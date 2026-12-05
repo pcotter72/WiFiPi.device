@@ -1,0 +1,350 @@
+WiFiPi.device - Change History
+==============================
+
+A SANA-II network driver for the Broadcom CYW43xx SDIO Wi-Fi (Raspberry
+Pi onboard WLAN) under Emu68 on PiStorm.
+
+This is a FORK of Michal Schulz's WiFiPi.device (MPL-2.0),
+github.com/michalsc/WiFiPi.device @ commit 1752e4f.  The fork deviates
+from upstream's 0.x numbering at 1.0 to mark its added features; see
+FORK.md.  Upstream copyright is retained.
+
+
+1.10 (02.11.2026)
+  - 5 GHz channels are 20 MHz wide by default: the firmware's "bw_cap" for
+    the 5 GHz band is set during bring-up, with the radio taken down for it
+    as the firmware requires (the UP that follows brings it back).  2.4 GHz
+    is not touched (20 MHz only on this module anyway).  Reason, measured
+    01./02.11.2026 on an A1200 + PiStorm32-lite (CM4) under lwip-amiga and
+    an A2000 + PiStorm (Pi 3A+) under MiamiDx + CAOSwifi.mni, 5 GHz access
+    point at 80 MHz on channels 36-48, uploads to a PC on the LAN counted on
+    the PC, 3 x 10 s per setting, the 80 MHz release measured before and
+    after each change: at 80 MHz both Amigas sent 0.4-1.8 MB/s for hours
+    (downloads 3-7 MB/s, once 1.3; 2.4 GHz on the same A1200: 5.0-5.7 MB/s;
+    the day before, in a good phase, the A2000 did 3.6-3.9 at 80 MHz), at
+    40 MHz 3.2-3.4 MB/s on the CM4 but 0.8 on the Pi 3A+, at 20 MHz 2.6-2.7
+    on both (downloads 5.9 on the CM4, 4.1 on the Pi 3A+ under Miami).  One
+    of nine 20 MHz associations still ran at 0.75 MB/s, so the narrower
+    channel lessens the problem rather than removing it.  What makes the
+    80 MHz link slow in phases is not known, and only this one access point
+    (a TP-Link whose 5 GHz offers channels 36-48 only) has been measured.
+    20 MHz carries 72 Mbit/s on air; the best uploads measured from these
+    machines were 7.6-10.1 MB/s uncapped on 26.10.2026 (netio; the width
+    was not recorded, the access point was at 80 MHz), so the default
+    trades some peak on a good link for a link that does not collapse.
+    The cost of 20 MHz on a good link has not been measured.
+  - ENV:CAOSwifi/Width5G chooses the widest 5 GHz channel: 20 (default), 40
+    or 80; anything else means 20.  It is read where the prefs are loaded,
+    before the bring-up, so a change needs a network restart.  To set it
+    for good:
+        MakeDir ENVARC:CAOSwifi ENV:CAOSwifi   (once; without the drawer
+                                                SetEnv SAVE fails with RC 10)
+        SetEnv SAVE CAOSwifi/Width5G 80
+    A separate variable rather than a line in ENV:Sys/Wireless.prefs: that
+    file's parser (in this and every older driver) stops at a key it does
+    not know.  The width and the firmware's answer are logged (wifilog):
+        5 GHz channel width: up to 20 MHz (default), rc 0
+    ("(ENV:CAOSwifi/Width5G)" when the variable chose it; with 80 nothing is
+    sent, as 1.9 behaved, and the line has no rc).  Chip ID 43430 (Pi 3B,
+    Zero W; the Zero 2 W's 43436 reports the same ID) has no 5 GHz band -
+    nothing is sent there (not tested, no such board here).
+    Checked on the A1200 (sanautil STATUS after each restart): 80 -> channel
+    42, 325 Mbit/s; 40 -> channel 38, 150 Mbit/s; 20, "60" and no variable
+    -> channel 36, 72 Mbit/s.  10 network stop/start cycles under lwip-amiga
+    4.108 with this build, all clean.
+  - build.py --bw5g=N (the 01.11.2026 diagnostic option) is retired; the
+    variable replaces it.
+
+1.9 (31.10.2026)
+  - Firmware commands time out.  Every synchronous command (set/get var,
+    plain commands) waited in WaitPort() for its answer with no limit; one
+    answer that never came hung the caller for ever.  That was the 30.10
+    restart hang: the lwIP stack task stuck in S2_CONFIGINTERFACE ->
+    wifi_bring_up -> PacketSetVar("bus:rxglom") while the packet receiver
+    idled in its main Wait() (one TaskDump, A2000).  Now the receiver, the
+    only task that owns the list of waiting commands, writes a command off
+    after 2500 ms (brcmfmac's DCMD_RESP_TIMEOUT) and the caller gets the
+    private code FWCMD_TIMEOUT (-1000, outside the BCME_* range).  A late
+    answer matches no waiting command and is dropped.  Each timeout is
+    counted and logged in the connection log (wifilog):
+      Firmware timeout #<n>: cmd <no.> '<var or ->' id <id>, <ms> ms, task '<name>'
+    (cmd 263 = set var, 262 = get var).
+    When the receiver ends, commands still waiting or queued are written
+    off too, so nobody is left waiting.
+  - Bring-up resends a timed-out command up to twice (all of them are plain
+    settings; the CLM upload is not resent - a timed-out chunk ends the
+    upload) and logs "Bring-up: '<name>' unanswered, n tries" or
+    "answered on try n".  After 6 timed-out attempts in one bring-up the
+    firmware is taken as gone: the remaining commands and the join are
+    skipped and logged, so S2_CONFIGINTERFACE returns after at most 15 s of
+    waiting instead of never.
+  - bus:rxglom (the command of the 30.10 hang) is handled on its own:
+    measured on the A2000 with a test build that throws away the first
+    rxglom answer (build.py --inject-drop), once the firmware has taken
+    rxglom=1 it ignores every control frame sent without glom framing - with
+    plain resends all 11 test restarts ended with no network (every later
+    command timed out).  An unanswered rxglom is therefore resent WITH glom
+    framing (then plain once more, should the first one never have reached
+    the firmware).  With that, 20 of 20 test restarts recovered: one
+    timeout, the glom-framed resend answered, joined, DHCP lease, 10 s per
+    restart (2.5 s more than a normal one).
+  - The cmdwatch diagnostic (build.py --cmdwatch/--cmdwatch-quiet, 30.10)
+    is retired; the timeout lines replace it in every build.
+  - The packet header inside a waiting command moved from offset 32 to 48
+    (send time + flag added); still a multiple of 16.
+  - packet.c and wifi_connect.c are shared with CAOSwifi.mni: it compiles
+    clean with the change (compile check only, no MNI release).
+  - build.py --inject-drop: the test build above ('.injdrop'); never ship it.
+  - Tested 31.10.2026 on the A2000 (Amiga with a PiStorm (Emu68), OS 3.2.3,
+    lwip-amiga CaffeineOS build, 20-restart series each): 1.9 normal 20 of
+    20 up with no timeout at all (the natural hang did not occur in these
+    runs, as with the 30.10 diagnostic builds; 1.8 hung in 5 of ~29), the
+    injected loss 20 of 20 recovered.  Why the rxglom answer is lost in the
+    first place is still open; 1.9 recovers from it instead of hanging.
+
+1.8 (30.10.2026)
+  - S2EVENT_CONNECT is reported when the link can carry traffic: once
+    E_LINK up, PSK_SUP KEYED (WPA: keys installed) and E_SET_SSID success
+    (the join is complete) have all arrived, whichever comes last - no
+    longer at E_LINK up alone.  On the A1200 KEYED follows E_LINK up by
+    0.5-1 s and E_SET_SSID follows KEYED by 1-2 s; lwip-amiga's SANA-II
+    backend (fork branch feature/sana2-session-events) starts DHCP on
+    CONNECT, and a DISCOVER sent at E_LINK up or at KEYED never reached the
+    LAN in any test run while the 2 s retry (after E_SET_SSID) did.
+    DISCONNECT is unchanged.  The MNI driver shares packet.c but its
+    ReportEvents() is a no-op, so CAOSwifi.mni is not affected.
+
+1.7 (25.10.2026)
+  - Renamed: the device is now CAOSwifi.device (was wifipi.device), so it
+    can live next to Michal Schulz's upstream wifipi.device on the same
+    system.  CaffeineOS tells them apart in Prefs/Network/Wlan_Device_Selector:
+    CAOSwifi.device joins and does WPA itself; the upstream wifipi.device is
+    started through WirelessManager.  Interface file for RoadShow/lwIP:
+    DEVS:NetInterfaces/Wlan/CAOSwifi (device=CAOSwifi.device).  The tools
+    (wifilog, wifipi-scan, wifipi-stats), netsummary and ChangeWPA look for
+    CAOSwifi.device first.  $VER is "CAOSwifi 1.7"; no driver code changed.
+    The build writes CAOSwifi.device (build.py OUT); the WIFI_* macros,
+    task names and the RAM:T/wifipi.txt debug file keep their names.
+  - Tested 2026-10-25 under lwip-amiga 1.6 on the A1200 (exec 45.20):
+    0 TCP hangs in 60 netio passes with the 1.6 code; the Roadshow hang
+    (1.6, ~1 in 10 passes) did not appear there.  See
+    wifipi.mni/bench/RESULTS-2026-10-22.txt.
+
+1.6 (15.10.2026)
+  - Faster receive and transmit, ported from Tinic Uro's MPL-2.0 WiFiPi
+    fork (github.com/tinic/WiFiPi.device; the driver behind AmiNetXDuo's
+    anxwifipi.device, which reaches 34-36 Mbit/s in and 52-61 out on an
+    A1200 + PiStorm32 Lite at 5 GHz, under its own stack):
+      * The receiver now takes every frame the chip has queued on each
+        wake-up (up to 64), not one frame per timer tick.
+      * A lowest-priority poller task watches the chip's interrupt line (a
+        status bit in the SDIO host, read only -- no ARM interrupt is used)
+        and wakes the receiver as soon as data is waiting; a queued write is
+        sent 200 us after it was queued instead of at the next tick (every
+        TCP ACK used to wait for it, up to 100 ms when idle).  The poller
+        sleeps 10 ms after the last traffic.  The chip's interrupt status
+        is now cleared on each wake-up, as the firmware expects.
+      * The fallback tick is 2 ms right after traffic, 10 ms for the next
+        second, then a VBLANK tick when idle (was 1 ms backing off to
+        100 ms).
+      * SDIO controller waits read the register continuously instead of in
+        10 us steps (they were 23.5% of the CPU in Tinic's profile).  The
+        two command-inhibit waits that could spin for ever now time out.
+      * Network scan: no channel list (the old one named 2.4 GHz channels in
+        a format the 43455 reads as invalid), so the firmware scans every
+        channel the country allows on 2.4 and 5 GHz; 230 ms passive dwell
+        so a 5 GHz network's beacon is not missed; a scan ends on the
+        firmware's end status, not on the first event without results.
+    To be measured on our hardware against 1.5 (netio, same AP and band).
+  - Fixed: with the chip's interrupt line exposed (above), the SDIO
+    interrupt handler sent SEND_STATUS (CMD13) ahead of every command for
+    as long as the line was up.  An SDIO-only card never answers CMD13, so
+    the receiver busy-waited on it and the machine stalled at Online
+    (CM4, 16.10.2026; everything but window dragging stopped).  Removed,
+    as in Tinic Uro's fork.
+  - Fixed: the poller task could still be running its last instructions
+    when Expunge unloaded the code (it signalled the receiver before it
+    had finished, at the lowest priority).  Its exit, and the receiver's
+    and unit task's, now run under Forbid up to the final return.
+  - Fixed: Expunge could run twice at once.  Miami's CloseDevice expunges
+    the driver when a memory flush had already asked for it, and that
+    teardown waits; a second "Avail FLUSH" arriving meanwhile (the usual
+    stop scripts do one a few seconds after Miami's QUIT) would have torn
+    everything down a second time.  The second call is now ignored.
+  - Fixed: the synchronous firmware commands assumed CreateMsgPort() and
+    the pool allocation succeed; a task with no free signal would have
+    waited on a NULL port.  They now fail with BCME_NOMEM.
+  - Fixed: requests still queued at the unit task when it exits are now
+    failed with IOERR_ABORTED instead of vanishing with the queue.
+  - Debug (sashimi) build: Close and Expunge report the calling task, its
+    priority, the open count, flags and free signals, and every teardown
+    step, each followed by a short wait so Sashimi can show it although
+    exec runs Close and Expunge under Forbid.
+
+1.5 (15.10.2026)
+  - Keeps reconnecting until the network is back (like WirelessManager).
+    Before, a drop got up to 3 quick retries 1 s apart, and if the access
+    point was still down (e.g. a router reboot) the first retry failed with
+    "network not found" and the driver gave up.  Now a retry that finds no
+    network schedules the next one after 2 s, 5 s, then every 10 s, for as
+    long as the interface is online; the same slower retries also follow
+    the 3 quick ones when the password has already worked since connecting.
+    While retrying, the drop is still not reported to the stack, so Miami
+    keeps the interface (and its address) and TCP resumes when the link is
+    back.  A wrong password still stops at once; going offline stops it.
+    A retry that gets no answer from the firmware at all is written off
+    after 20 s.  'wifilog' shows each step (throttled to about once a
+    minute after the first three).
+  - SDIO card init now follows the SDIO protocol: CMD5 is repeated until
+    the chip reports "I/O ready" (C bit), and an unanswered CMD5 probe is
+    retried, both bounded like Linux (100 tries, 10 ms apart).  The old
+    code sent CMD5 once and carried on.  Measured on an A500/Pi3: on a
+    cold boot the chip needs ~20 ms (3 tries) to become ready, after a
+    reload ~48 ms just to answer at all.  Fixes OpenDevice failing on a
+    driver reload (network off -> on without reboot: "Not a SDIO card"),
+    and the intermittent failure of quiet builds on a cold boot where less
+    logging left the chip too little time.
+  - The Wi-Fi chip is powered off (WL_ON low) when the driver unloads.
+  - A failed hardware init no longer leads to memory corruption or a hang:
+    OpenDevice now returns IOERR_OPENFAIL instead of using a NULL unit
+    (which wrote to low memory and could report the unit busy), and
+    Expunge no longer hangs (Avail FLUSH froze the machine) - it unloads
+    cleanly, so the next OpenDevice retries init.
+  - WPA key bytes are no longer printed to the debug console (S2_SETKEY
+    dumped them to the Emu68 serial console even in the release build).
+  - The release build no longer writes to Emu68's debug port (0xdeadbeef,
+    the Pi serial console).  Emu68 9e69a86 prepares to move that port above
+    RAM on boards whose RAM reaches 0xdeadbeef, where such a write would
+    land in memory.  Diagnostics: 'wifilog' and wifipi.device.sashimi.
+  - Mailbox request buffer is now aligned to the ARM cache line (64 bytes)
+    instead of the 68040's 32.  Emu68 1.1 (d9059de and later) ships
+    68040.library 2.0, whose CachePostDMA maintains whole 64-byte ARM lines
+    and cleans the two end lines before invalidating; a line shared with
+    another allocation could then write stale bytes over the VideoCore's
+    reply.  The buffer now owns every line it touches.  Also: a failed
+    allocation of that buffer now fails init cleanly instead of using a
+    NULL-derived pointer.
+
+
+1.4 (04.07.2026)
+  - Automatic reconnect after an access-point-side drop.  If the AP kicks
+    an established (or establishing) link - the classic case is deauth
+    reason 2 "previous session expired" when the AP still holds a stale
+    session for our MAC, e.g. after switching between wifipi.device and
+    wifipi.mni - the driver now re-issues the saved join by itself instead
+    of staying offline until the user reconnects manually.
+      * Armed directly on the AP's deauth/disassoc kick (and, as a catch-all,
+        on link-down for kick-less drops such as beacon loss) when a join is
+        configured and wanted; fires from the packet-receiver loop after a
+        1-second grace period (blocking control commands are replied by that
+        very loop, so the retry uses the same S_LOCK-free async setter as
+        the escan trigger).  Arming on the kick matters: the firmware can
+        delay the link-down event ~4 s, by which time Miami's DHCP has
+        already given up.
+      * While a retry is in flight, the error/disconnect events for the drop
+        are NOT reported to the stack: Miami responds to them by abandoning
+        the interface, which would defeat the repair.  They are reported as
+        usual once the retries are spent (or were never armed).
+      * Clear wrong-password diagnostics for APs that kick with reason 2
+        instead of the standard reason 15: a WPA drop that happens before
+        the firmware supplicant reported "password accepted" is logged with
+        "- the password check had not completed"; when a reconnect attempt
+        is dropped the same way (a stale session resolves on the first
+        retry, a wrong password never does) the log says plainly "the
+        Wi-Fi password is probably wrong", as does the final give-up line.
+      * Expunge now disassociates and brings the MAC down before stopping
+        the driver tasks (mirroring the MNI driver's offline).  Tearing the
+        device down while still associated left a stale session on the
+        access point, which then kicked the NEXT bring-up (this driver's or
+        wifipi.mni's) with reason 2 "previous session expired" - the very
+        loop this feature addresses.
+      * At most 3 retries; the budget refills when the connection is
+        confirmed good (WPA: 4-way handshake KEYED; open networks: link-up).
+      * Wrong-password failures (deauth/disassoc reason 15, supplicant
+        timeout) are never retried, so the real error stays visible.
+      * A deliberate S2_OFFLINE disarms it; S2_ONLINE re-arms it.
+      * Progress appears in the wifilog connection log
+        ("Reconnecting (attempt 1 of 3)...").
+    Shared with wifipi.mni (implemented in the common transport sources).
+
+1.3 (02.07.2026)
+  - Fixed an immediate system crash (illegal instruction, alert 80000004)
+    when a tool opened the device with a plain IORequest and then issued
+    NSCMD_DEVICEQUERY. Scout's device-detail window ("More") does exactly
+    this for units 0..15; clicking wifipi.device rebooted the machine.
+      * The limited/NSCMD open mode incremented the open counters but never
+        set io_Unit, so BeginIO (and Close) dereferenced a NULL unit. It
+        now sets io_Unit to the real unit, so NSCMD_DEVICEQUERY is serviced
+        correctly and the open/close counts stay balanced.
+      * BeginIO now also guards against a NULL io_Unit as defence in depth,
+        replying IOERR_OPENFAIL instead of crashing, so no malformed or
+        stray request can take the machine down.
+  - Scout now shows wifipi.device as a SANA-II device with its supported
+    command list, as intended.
+  - Cleanup: disabled two leftover debug packet-hexdump blocks (EAPOL RX in
+    ProcessDataPacket, EAPOL TX in SendGlomDataPacket) that were compiled in
+    unconditionally and wrote every WPA-handshake frame to the Emu68 debug
+    console even in release builds. No functional change; slightly smaller
+    and no console traffic during the (timing-sensitive) handshake.
+
+1.2 (01.07.2026)
+  - SDPCM TX flow-control hardening in the shared transmit path (these
+    surfaced while making the native wifipi.mni driver serve sustained
+    uploads, but they are latent robustness fixes for this device too):
+      * Reserve 2 TX credits for the control path, so a data flood can no
+        longer drain the firmware's credit window to zero and starve
+        control frames (which would put host and card out of sync).
+      * Treat a wrapped "negative" credit window as zero instead of a
+        huge credit count.
+      * Keep the packet receiver polling at full rate whenever a transmit
+        is pending, avoiding a wake-rate collapse under load.
+  - No behaviour change for normal use; the device is at least as fast
+    and steadier under heavy sustained traffic.
+
+1.1 (30.06.2026)
+  - Connection diagnostics: a ConnLog ring (in WiFiBase) records every
+    connection step in plain language - decoding 802.11 reason/status
+    codes (e.g. wrong password, AP off / out of range) - retrievable via
+    the private SANA-II command WIFIPI_GETCONNLOG.
+  - New 'wifilog' daemon logs that trace to T:wifidebug, replacing the
+    old WirelessManager logging.  The ConnLog ring is also published as a
+    public named SignalSemaphore so the native wifipi.mni driver can
+    expose the same trace.
+  - Rewrote all connection-log messages into plain, actionable English
+    (shared transport, so it helps both this device and wifipi.mni).
+  - Scan-while-online plumbing factored into the shared receiver loop so
+    the native MNI driver can scan while it owns the chip.
+  - Regulatory country is read back from firmware after the SET to prove
+    what actually took (logs a "DIFFERS" marker on a silent CLM fallback).
+  - The full firmware bring-up was extracted into a shared
+    wifi_connect.c (wifi_bring_up / Connect) so the SANA-II device and
+    the native wifipi.mni driver associate through identical code.
+  - Fixed a MuForce hit: FindPort in the tools' single-instance check now
+    runs under Forbid().
+
+1.0 (22.06.2026)  -  first fork release
+  - Config front-end: reads ENV:Sys/Wireless.prefs (country= and
+    network={ ssid, psk, key_mgmt }); accepts a quoted ASCII passphrase
+    or a 64-hex pre-computed PMK; '#' comment lines.
+  - Internal WPA2-PSK supplicant: the firmware runs the 4-way handshake
+    (SET_WSEC_PMK), so no external WirelessManager / host EAPOL is needed.
+    HW-confirmed: associate + DHCP + ping + FTP + Samba + web.
+  - Regulatory country iovar (country=XX), applied after CLM upload.
+  - S2_GETSPECIALSTATS: RSSI / noise / TX-rate / channel records, plus a
+    'wifipi-stats' SANA-II viewer tool.
+  - Network scan: S2_GETNETWORKS via the firmware escan (fixed the
+    per-network taglist TAG_DONE termination); 'wifipi-scan' CLI tool;
+    scan also works before the interface is brought online (self-ups).
+  - Pi Zero W / 3B (BCM43430) board-matrix entry added.
+  - Debug logging gated behind -DWIFI_QUIET; quiet release build is ~32%
+    smaller.
+  - Version set to 1.0 to mark the fork.
+
+0.x (upstream)
+  - Michal Schulz's original WiFiPi.device.  See upstream history.
+
+
+License
+-------
+WiFiPi.device fork (c) 2026 Pedro Cotter, licensed MPL-2.0, on top of
+Michal Schulz's WiFiPi.device (MPL-2.0).

@@ -273,6 +273,14 @@ struct SDIO {
     struct MinList *    s_CtrlWaitList;
     struct IOSana2Req * s_ScanRequest;
 
+    /* Card-line poller (packet.c PacketPoller; after Tinic Uro's WiFiPi fork) */
+    struct Task *       s_PollTask;         // poller task, NULL = none running
+    ULONG               s_PollWake;         // the poller's own wake signal mask
+    BYTE                s_PollSignal;       // receiver's signal the poller raises
+    volatile UBYTE      s_PollAsleep;       // poller is in Wait(): Signal to resume
+    UBYTE               s_RxUnicast;        // this wake-up read a frame for us
+    UBYTE               s_TxFlowCtl;        // last SDPCM flow-control byte (WIFI_FC_HOLD)
+
     struct SignalSemaphore s_Lock;
     APTR                s_SDIO;
     ULONG               s_CardRCA;
@@ -317,8 +325,15 @@ struct SDIO {
     void    (*SendPKT)(UBYTE *pkt, ULONG length, struct SDIO *);
     void    (*RecvPKT)(UBYTE *pkt, ULONG length, struct SDIO *);
     ULONG   (*GetIntStatus)(struct SDIO *);
+
+    ULONG   s_CmdTimeouts;  /* firmware commands written off unanswered (1.9) */
 };
 
 struct SDIO * sdio_init(struct WiFiBase *WiFiBase);
+
+/* Card interrupt line (DAT1) as a polled status: see sdio.c */
+void sdio_card_int_expose(struct SDIO *sdio);
+BOOL sdio_card_asserting(struct SDIO *sdio);
+ULONG sdio_service_card(struct SDIO *sdio);
 
 #endif /* _SDIO_H */

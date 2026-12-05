@@ -14,7 +14,11 @@
 #include "brcm_sdio.h"
 #include "brcm_chipcommon.h"
 
+#ifdef WIFI_QUIET
+#define D(x) do { if (0) { x; } } while (0)   /* compiled out, no logging */
+#else
 #define D(x) x
+#endif
 
 /* Agent registers (common for every core) */
 #define BCMA_OOB_SEL_OUT_A30		0x0100
@@ -1041,7 +1045,7 @@ int chip_init(struct SDIO *sdio)
     D(bug("[WiFi] chip_init\n"));
 
     if (chip == NULL)
-        return 0;
+        { TRACE(WiFiBase, "chip_init fail @line %ld", (ULONG)__LINE__); return 0; }
 
     // Initialize list of cores
     _NewList(&chip->c_Cores);
@@ -1080,7 +1084,7 @@ int chip_init(struct SDIO *sdio)
     if (!sdio_buscoreprep(sdio))
     {
         FreePooled(WiFiBase->w_MemPool, chip, sizeof(struct Chip));
-        return 0;
+        { TRACE(WiFiBase, "chip_init fail @line %ld", (ULONG)__LINE__); return 0; }
     }
 
     sdio->Write32(CORE_CC_REG(SI_ENUM_BASE_DEFAULT, gpiopullup), 0, sdio);
@@ -1111,7 +1115,7 @@ int chip_init(struct SDIO *sdio)
     {
         D(bug("[WiFi] SB type SOCI not supported!\n"));
         FreePooled(WiFiBase->w_MemPool, chip, sizeof(struct Chip));
-        return 0;
+        { TRACE(WiFiBase, "chip_init fail @line %ld", (ULONG)__LINE__); return 0; }
     }
 
     chip->GetCore = brcm_chip_get_core;
@@ -1125,7 +1129,7 @@ int chip_init(struct SDIO *sdio)
             FreePooled(WiFiBase->w_MemPool, core, sizeof(struct Core));
         }
         FreePooled(WiFiBase->w_MemPool, chip, sizeof(struct Chip));
-        return 0;
+        { TRACE(WiFiBase, "chip_init fail @line %ld", (ULONG)__LINE__); return 0; }
     }
 
     chip->SetPassive(chip);

@@ -1,0 +1,64 @@
+WiFiPi tools - Change History
+=============================
+
+Three companion CLI tools for the WiFiPi Wi-Fi drivers.  Each tool
+auto-detects whether the native MNI driver (CAOSwifi.mni, formerly
+wifipi.mni) or the SANA-II device (CAOSwifi.device, formerly wifipi.device)
+owns the chip and talks to whichever is present.
+
+
+wifilog 1.0 (30.06.2026)
+  - Detachable connection-diagnostics daemon: streams the driver's
+    ConnLog trace (association steps, wrong-password / AP-off decoding)
+    to T:wifidebug.
+  - Attaches to either driver: the SANA-II device via WIFIPI_GETCONNLOG,
+    or the native wifipi.mni driver via its published ConnLog semaphore.
+  - Never cold-loads a driver (would grab the SDIO chip and deadlock):
+    a WAIT/ATTACH state machine waits until Miami brings a driver up,
+    then latches on.  Can be started safely at boot before the stack.
+  - 'wifilog wait [secs]' blocks until the connection succeeds or fails
+    and sets the shell $rc accordingly (0 = connected, 20 = failed /
+    timeout), for use as a gate in network-startup scripts.
+  - 'wifilog stop' signals the running daemon; the control port doubles
+    as an init-OK handshake so the launcher learns if start failed.
+  - Fixed a MuForce hit: the single-instance FindPort check runs under
+    Forbid().
+
+wifipi-scan 1.0 (30.06.2026)
+  - Lists nearby Wi-Fi networks (SSID / signal dBm / channel / band).
+  - Works against the SANA-II device (S2_GETNETWORKS) and, when the
+    native wifipi.mni driver is active, scans WHILE ONLINE via the
+    driver's private scan LVO - no second chip init, no freeze.
+  - Also works against other wireless SANA-II drivers (e.g. prism2).
+
+wifipi-stats 1.0 (30.06.2026)
+  - SANA-II ListBrowser viewer for the link: MAC, RSSI / noise / SNR,
+    TX rate, and packet counters (S2_GETGLOBALSTATS + S2_GETSPECIALSTATS).
+
+
+License
+-------
+(c) 2026 Pedro Cotter, MPL-2.0 (part of the WiFiPi.device fork).
+
+
+wifilog 1.1 (25.10.2026)
+  - Follows the driver rename: attaches to CAOSwifi.device (SANA-II) and
+    names it in the T:wifidebug banner.  No functional change.
+
+wifilog 1.2 (26.10.2026)
+  - MNI banner names CAOSwifi.mni (the renamed wifipi.mni).  Attachment is
+    by the published ConnLog semaphore, so both MNI names work.
+
+
+wifipi-scan 1.1 (25.10.2026)
+  - Default SANA-II device is CAOSwifi.device; the cold-load path tries
+    CAOSwifi.device, then wifipi.device.
+
+wifipi-scan 1.2 (26.10.2026)
+  - Online scan opens CAOSwifi.mni first, then wifipi.mni, and prints the
+    name of the library it used.
+
+
+wifipi-stats 1.1 (25.10.2026)
+  - Default device is CAOSwifi.device (pass wifipi.device or an .mni name
+    as before to watch another driver).

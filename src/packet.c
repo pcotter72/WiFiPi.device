@@ -9,9 +9,11 @@
 #if defined(__INTELLISENSE__)
 #include <clib/exec_protos.h>
 #include <clib/utility_protos.h>
+#include <clib/timer_protos.h>
 #else
 #include <proto/exec.h>
 #include <proto/utility.h>
+#include <proto/timer.h>
 #endif
 
 #include "d11.h"
@@ -209,14 +211,129 @@ struct PacketMessage {
     APTR            pm_RecvBuffer;
     ULONG           pm_RecvSize;
     APTR            pm_PacketData;
+    /* 1.9, receiver task only: when the command went to the firmware, and
+     * set when it was written off unanswered (FWCMD_TIMEOUT).  16 bytes, so
+     * the frame below stays at offset 48 (a multiple of 16, as 32 was). */
+    struct timeval  pm_SentAt;
+    ULONG           pm_TimedOut;
+    ULONG           pm_Pad;
     struct Packet   pm_PacketHeader[];
 };
 
 
+#ifdef WIFI_QUIET
+#define D(x) do { if (0) { x; } } while (0)   /* compiled out, no logging */
+#else
 #define D(x) x
+#endif
 
 #define VENDOR_SPECIFIC_IE  221
 #define WLAN_EID_RSN 48
+
+/* ---- Connection-event log -------------------------------------------------
+ * ConnLog() formats one line (RawDoFmt) into a stack buffer and copies it into
+ * the WiFiBase ring under Forbid (the writer is the packet-receiver task; the
+ * reader is the unit task servicing WIFIPI_GETCONNLOG).  RAM only -- no serial,
+ * no DOS, no allocation -- and only ever called from control-plane event paths,
+ * so it never touches the data fast-path. */
+struct LogPut { char *lp_Pos; char *lp_End; };
+
+static void logputch(REGARG(UBYTE c, "d0"), REGARG(struct LogPut *ctx, "a3"))
+{
+    if (ctx->lp_Pos < ctx->lp_End)
+        *ctx->lp_Pos++ = (char)c;
+}
+
+void ConnLog(struct WiFiBase *base, CONST_STRPTR fmt, ULONG *args)
+{
+    struct ExecBase *SysBase = base->w_SysBase;
+    struct ConnLog *cl = &base->w_ConnLog;
+    char line[CONNLOG_LINELEN];
+    struct LogPut ctx;
+    ULONG slot;
+    char *d;
+    const char *s;
+    int n;
+
+    ctx.lp_Pos = line;
+    ctx.lp_End = line + CONNLOG_LINELEN - 1;
+    RawDoFmt((CONST_STRPTR)fmt, args, (APTR)logputch, &ctx);
+    *ctx.lp_Pos = 0;
+
+    Forbid();
+    slot = cl->cl_NextSeq % CONNLOG_LINES;
+    d = cl->cl_Lines[slot];
+    s = line;
+    n = CONNLOG_LINELEN - 1;
+    while (n-- && (*d++ = *s++))
+        ;
+    cl->cl_Lines[slot][CONNLOG_LINELEN - 1] = 0;
+    cl->cl_NextSeq++;
+    Permit();
+}
+
+/* 802.11 deauth/disassoc reason code -> plain-English explanation. */
+static CONST_STRPTR reason_str(ULONG r)
+{
+    switch (r)
+    {
+        case 0:  return (CONST_STRPTR)"no reason given";
+        case 1:  return (CONST_STRPTR)"unspecified reason";
+        case 2:  return (CONST_STRPTR)"previous session expired";
+        case 3:  return (CONST_STRPTR)"the access point is shutting down";
+        case 4:  return (CONST_STRPTR)"disconnected for being idle too long";
+        case 5:  return (CONST_STRPTR)"the access point is too busy";
+        case 6:  return (CONST_STRPTR)"protocol error (out of sequence)";
+        case 7:  return (CONST_STRPTR)"protocol error (out of sequence)";
+        case 8:  return (CONST_STRPTR)"the access point is leaving";
+        case 9:  return (CONST_STRPTR)"not authenticated";
+        case 13: return (CONST_STRPTR)"invalid security settings";
+        case 14: return (CONST_STRPTR)"data security (MIC) check failed";
+        case 15: return (CONST_STRPTR)"wrong password (security handshake timed out)";
+        case 16: return (CONST_STRPTR)"group-key handshake timed out";
+        case 17: return (CONST_STRPTR)"security settings do not match the network";
+        case 18: return (CONST_STRPTR)"incompatible encryption (group cipher)";
+        case 19: return (CONST_STRPTR)"incompatible encryption (pairwise cipher)";
+        case 20: return (CONST_STRPTR)"incompatible key management";
+        case 23: return (CONST_STRPTR)"802.1X authentication failed";
+        case 24: return (CONST_STRPTR)"encryption type rejected by the access point";
+        default: return (CONST_STRPTR)"unknown reason";
+    }
+}
+
+/* BRCMF_E_STATUS_* (join / set-ssid result) -> plain-English explanation. */
+static CONST_STRPTR setssid_status_str(ULONG s)
+{
+    switch (s)
+    {
+        case 0:  return (CONST_STRPTR)"success";
+        case 1:  return (CONST_STRPTR)"the attempt failed";
+        case 2:  return (CONST_STRPTR)"timed out";
+        case 3:  return (CONST_STRPTR)"the network was not found";
+        case 4:  return (CONST_STRPTR)"cancelled";
+        case 5:  return (CONST_STRPTR)"no response from the access point";
+        default: return (CONST_STRPTR)"the attempt failed";
+    }
+}
+
+/* Firmware WPA-supplicant state (BRCMF_E_PSK_SUP status) -> plain text.
+ * KEYED (6) = the 4-way handshake completed (password accepted); TIMEOUT (7)
+ * almost always means the Wi-Fi password is wrong. */
+static CONST_STRPTR sup_status_str(ULONG s)
+{
+    switch (s)
+    {
+        case 0:  return (CONST_STRPTR)"idle";
+        case 1:  return (CONST_STRPTR)"starting";
+        case 2:  return (CONST_STRPTR)"requesting identity";
+        case 3:  return (CONST_STRPTR)"authenticating";
+        case 4:  return (CONST_STRPTR)"authenticated";
+        case 5:  return (CONST_STRPTR)"exchanging keys";
+        case 6:  return (CONST_STRPTR)"password accepted";
+        case 7:  return (CONST_STRPTR)"FAILED - the password is probably wrong";
+        default: return (CONST_STRPTR)"in progress";
+    }
+}
 
 
 
@@ -336,10 +453,47 @@ int SetWPAVersion(struct SDIO *sdio, struct WiFiNetwork *network, ULONG wpa_vers
 #define PACKET_RECV_STACKSIZE   (65536 / sizeof(ULONG))
 #define PACKET_RECV_PRIORITY    5
 
-#define PACKET_WAIT_DELAY_MIN   1000
-#define PACKET_WAIT_DELAY_MAX   100000
+/*
+ * Receiver timing, after Tinic Uro's WiFiPi fork (commits 7f98752, 1df41b3,
+ * f97a098, 4695bf8; measured on an A1200 + PiStorm32 Lite, 5 GHz,
+ * 2026-09-18/19).  The fast path is the poller (PacketPoller below), which
+ * wakes the receiver the moment the card's line is up or a write has waited
+ * POLL_WRITE_US.  The timer tick is the fallback that wakes everything when
+ * the machine was idle, in three steps: PACKET_WAIT_DELAY_MIN (2 ms) right
+ * after a frame in or out -- TX credits ride the header of the next frame
+ * read, and a 10 ms tick there halved TX (61 -> 29 Mbit/s); while an exchange
+ * is recent (PACKET_QUIET_US) a PACKET_WAIT_DELAY_MAX MICROHZ tick; after
+ * that a PACKET_WAIT_DELAY_IDLE VBLANK tick, which rides the vertical-blank
+ * interrupt the machine takes anyway.  Each tick costs 155-220 us on Emu68
+ * (timer.device + Exec dispatch + the header read), so the count is what is
+ * spent: 500 ticks a second idle was 9.8% of the machine, the three-step
+ * schedule 0.42%.  The old 1 ms .. 100 ms back-off made a lone ping after a
+ * quiet second wait for the 100 ms tick (51 ms average at 1 s intervals).
+ */
+#define PACKET_WAIT_DELAY_MIN   2000
+#define PACKET_WAIT_DELAY_MAX   10000
+#define PACKET_WAIT_DELAY_IDLE  20000
+#define PACKET_QUIET_US         1000000
+
+/* The poller: lowest priority, a small stack, how long it keeps watching
+ * after the last traffic, and how long a queued write may wait for more
+ * writes to join it in one glom (long enough for a burst of the stack's
+ * writes, short enough that a lone ACK does not wait for a tick). */
+#define POLL_STACKSIZE          (8192 / sizeof(ULONG))
+#define POLL_PRIORITY           -128
+#define POLL_GRACE_US           10000
+#define POLL_WRITE_US           200
 
 #define PACKET_INITIAL_FETCH_SIZE   16
+
+/* Reserve this many SDPCM TX credits for the control path.  The firmware's
+ * credit window (s_MaxTXSeq - s_TXSeq) is shared by data AND control frames.
+ * If the data path drains it to zero, the host cannot send a control frame and
+ * host/card go out of sync -> the firmware stops granting credits -> TX wedges
+ * (seen under the higher upload rate of the MNI front-end; SANA rarely hit it).
+ * brcmfmac reserves 2 (TXCTL_CREDITS); it must not exceed the firmware's credit
+ * update threshold (2) or both sides deadlock waiting for each other. */
+#define TXCTL_CREDITS   2
 
 void PacketDump(struct SDIO *sdio, APTR data, char *src);
 
@@ -578,6 +732,154 @@ void UpdateNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
     tags->ti_Tag = S2INFO_Band;
     tags->ti_Data = ci.ci_Band == BRCMU_CHAN_BAND_2G ? S2BAND_B : S2BAND_A;
     tags++;
+
+    /* Terminate the per-network taglist so clients can walk it with
+     * GetTagData/NextTagItem (the 16 TagItems are AllocPooled, uncleared). */
+    tags->ti_Tag = TAG_DONE;
+    tags->ti_Data = 0;
+}
+
+/* Some APs kick a client whose 4-way handshake stalls with reason 2
+ * ("previous session expired") instead of the standard reason 15 -- which is
+ * also what a stale AP-side session looks like.  The discriminator is the
+ * firmware supplicant: a WPA join that was kicked BEFORE "password accepted"
+ * (w_SupKeyed) is suspect, and a RETRY kicked the same way almost certainly
+ * means the password is wrong (a stale session resolves on the first retry).
+ * These helpers word the connection log accordingly. */
+static int wpa_unkeyed(struct WiFiBase *base)
+{
+    return base->w_NetworkConfig.nc_KeyMgmt == NC_KEYMGMT_WPA_PSK &&
+           !base->w_SupKeyed;
+}
+
+/* Own log line (a suffix on the reason line overflows CONNLOG_LINELEN). */
+static void unkeyed_hint(struct WiFiBase *base)
+{
+    if (wpa_unkeyed(base))
+    {
+        if (base->w_RejoinAttempts > 0)
+            CLOG(base, "The reconnect attempt was dropped the same way - "
+                       "the Wi-Fi password is probably wrong.");
+        else
+            CLOG(base, "The password check had not completed when the "
+                       "connection dropped.");
+    }
+}
+
+static void ScheduleRejoin(struct WiFiBase *base, ULONG secs)
+{
+    /* Stamp the not-before time right here at the event (the receiver
+     * loop published w_TimerBase before any event can arrive), so the
+     * pause runs from the drop/failure itself. */
+    struct TimerBase *TimerBase = base->w_TimerBase;
+    base->w_RejoinDelay = secs;
+    if (TimerBase)
+    {
+        GetSysTime(&base->w_RejoinTime);
+        base->w_RejoinTime.tv_secs += secs;
+        base->w_RejoinTimeValid = 1;
+    }
+    else
+        base->w_RejoinTimeValid = 0;   /* poll stamps on its first pass */
+    base->w_RejoinPending = 1;
+}
+
+/* The password is known good: it completed the 4-way handshake since
+ * Connect(), or the network has none.  Only then may drops be retried
+ * without limit -- an unproven password that keeps getting kicked is most
+ * likely wrong (some APs kick with reason 2, not 15). */
+static int password_proven(struct WiFiBase *base)
+{
+    return base->w_NetworkConfig.nc_KeyMgmt != NC_KEYMGMT_WPA_PSK ||
+           base->w_SupKeyed;
+}
+
+/* S2EVENT_CONNECT means "the link carries traffic now".  The firmware
+ * reports the pieces separately and in varying order: E_LINK up
+ * (association), PSK_SUP KEYED (the 4-way handshake installed the keys,
+ * WPA only) and E_SET_SSID status 0 (the join we asked for is complete,
+ * on the A1200 1-2 s after KEYED).  Measured with lwip-amiga's DHCP started
+ * on CONNECT: a DISCOVER sent at E_LINK up or at KEYED never reached the
+ * LAN, the retry 2 s later (after E_SET_SSID) did.  So CONNECT is reported
+ * once, when the last of the three has arrived. */
+static void ReportConnectIfReady(struct WiFiBase *base, struct WiFiUnit *unit)
+{
+    if (base->w_ConnectReported || !(unit->wu_Flags & IFF_CONNECTED) ||
+        !base->w_JoinDone)
+        return;
+    if (base->w_NetworkConfig.nc_KeyMgmt == NC_KEYMGMT_WPA_PSK && !base->w_SupKeyed)
+        return;
+    base->w_ConnectReported = 1;
+    ReportEvents(unit, S2EVENT_CONNECT);
+}
+
+/* Persistent phase: schedule the next join after a growing pause, for as
+ * long as the interface is wanted online.  Returns 1 while recovery is
+ * scheduled (callers then keep the drop from the stack), 0 when not. */
+static int RejoinBackoff(struct WiFiBase *base)
+{
+    ULONG secs;
+
+    if (!base->w_RejoinIntent || !base->w_RejoinValid || base->w_RejoinBlocked)
+        return 0;
+    if (base->w_RejoinPending)
+        return 1;
+
+    if (base->w_RejoinMisses < 255)
+        base->w_RejoinMisses++;
+    secs = base->w_RejoinMisses == 1 ? WIFI_REJOIN_PAUSE1_SECS :
+           base->w_RejoinMisses == 2 ? WIFI_REJOIN_PAUSE2_SECS :
+                                       WIFI_REJOIN_PAUSE_SECS;
+    ScheduleRejoin(base, secs);
+
+    /* First few, then about once a minute, so the log ring keeps history. */
+    if (base->w_RejoinMisses <= 3 || base->w_RejoinMisses % 6 == 0)
+        CLOG(base, "Still trying to reconnect (%ld) - next attempt in %ld s.",
+             (ULONG)base->w_RejoinMisses, secs);
+    return 1;
+}
+
+/* Arm the deferred auto-rejoin (fired by the receiver loop) unless no join
+ * is wanted/saved, the drop was a wrong-password kick, or the fast retry
+ * budget is spent on a password that never worked (a proven one moves on
+ * to the persistent RejoinBackoff phase instead).  Called straight from the AP-initiated kick events
+ * (deauth/disassoc): waiting for E_LINK down is too slow -- the firmware can
+ * delay it ~4 s, by which time Miami's DHCP has already given up and taken
+ * the interface offline.  Returns 1 while recovery is armed or already
+ * pending -- callers then suppress their error/disconnect report to the
+ * stack, because Miami reacts to those by abandoning the interface, which
+ * would defeat the repair.  Returns 0 when no retry will happen. */
+static int ArmRejoin(struct WiFiBase *base)
+{
+    if (!base->w_RejoinIntent || !base->w_RejoinValid || base->w_RejoinBlocked)
+        return 0;
+
+    if (base->w_RejoinPending)
+        return 1;
+
+    /* Fast retries only before the persistent phase has begun: once it runs
+     * (w_RejoinMisses > 0) the retry fire no longer counts attempts, so a
+     * kick loop there must not fall back to uncounted 1-second retries. */
+    if (base->w_RejoinMisses == 0 && base->w_RejoinAttempts < WIFI_REJOIN_MAX)
+    {
+        ScheduleRejoin(base, WIFI_REJOIN_DELAY_SECS);
+        return 1;
+    }
+    /* Fast retries spent, but the password has worked: keep trying slower. */
+    if (password_proven(base))
+        return RejoinBackoff(base);
+
+    if (base->w_RejoinAttempts <= WIFI_REJOIN_MAX)
+    {
+        base->w_RejoinAttempts = WIFI_REJOIN_MAX + 1;   /* log the give-up only once */
+        if (wpa_unkeyed(base))
+            CLOG(base, "Giving up after %ld attempts - the Wi-Fi password "
+                       "is probably wrong.", (ULONG)WIFI_REJOIN_MAX);
+        else
+            CLOG(base, "Not reconnecting automatically (%ld attempts "
+                       "failed).", (ULONG)WIFI_REJOIN_MAX);
+    }
+    return 0;
 }
 
 void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
@@ -594,8 +896,17 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
         {
             struct EScanResult *escan = (APTR)((ULONG)pe + sizeof(struct PacketEvent));
             //D(bug("[WiFi] EScan result. Length %ld, BSS count %ld\n", LE32(escan->esr_Length), LE16(escan->esr_BSSCount)));
-            
-            if (escan->esr_BSSCount == LE16(0))
+
+            for (int i=0; i < LE16(escan->esr_BSSCount); i++)
+            {
+                UpdateNetwork(unit, &escan->esr_BSSInfo[i]);
+            }
+
+            /* Only PARTIAL (8) carries results and keeps the scan going, as in
+               brcmfmac's escan handler: the end is the status, not the first
+               event that happens to have no BSS -- ending there lost the
+               5 GHz results that came after it (Tinic Uro, commit 87c34de). */
+            if (pe->e_Status != 8)
             {
                 // Scan complete
                 if (unit->wu_ScanRequest)
@@ -603,17 +914,20 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
                     ReplyMsg((struct Message *)unit->wu_ScanRequest);
                     unit->wu_ScanRequest = NULL;
                 }
-                //D(bug("[WiFi] EScan complete\n"));
-            }
-
-            for (int i=0; i < LE16(escan->esr_BSSCount); i++)
-            {
-                UpdateNetwork(unit, &escan->esr_BSSInfo[i]);
             }
             break;
         }
 
         case BRCMF_E_ASSOC:
+            if (pe->e_Status == 0)
+                CLOG(base, "Joined the access point.");
+            else
+            {
+                CLOG(base, "FAILED: the access point refused to let us join (%s).",
+                     (ULONG)reason_str(pe->e_Reason));
+                if (!base->w_RejoinInFlight)    /* retry: SET_SSID/watchdog follow */
+                    ReportEvents(unit, S2EVENT_ERROR);
+            }
             D(bug("[WiFi] E_ASSOC\n"));
             if (unit->wu_AssocIE) FreeVecPooled(base->w_MemPool, unit->wu_AssocIE);
             unit->wu_AssocIE = NULL;
@@ -630,6 +944,15 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
             break;
         
         case BRCMF_E_AUTH:
+            if (pe->e_Status == 0)
+                CLOG(base, "Access point accepted us (authenticated).");
+            else
+            {
+                CLOG(base, "FAILED: the access point rejected authentication (%s).",
+                     (ULONG)reason_str(pe->e_Reason));
+                if (!base->w_RejoinInFlight)    /* retry: SET_SSID/watchdog follow */
+                    ReportEvents(unit, S2EVENT_ERROR);
+            }
             D(bug("[WiFi] E_AUTH "));
             if (pe->e_Status == 0) {
                 D(bug("OK\n"));
@@ -640,7 +963,90 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
             }
             break;
 
+        case BRCMF_E_SET_SSID:
+            /* Result of our join request.  Success means auth/assoc follow;
+             * NO_NETWORKS (3) is the clean "AP off / out of range" signal. */
+            if (pe->e_Status == 0)
+            {
+                CLOG(base, "Network found - connecting...");
+                base->w_JoinDone = 1;
+                ReportConnectIfReady(base, unit);
+            }
+            else if (base->w_RejoinInFlight)
+            {
+                /* Our retry found no network (AP rebooting / switched off)
+                 * or could not start: not a password problem, keep trying. */
+                base->w_RejoinInFlight = 0;
+                if (!RejoinBackoff(base))
+                    ReportEvents(unit, S2EVENT_ERROR);
+            }
+            else
+            {
+                if (pe->e_Status == 3)
+                    CLOG(base, "FAILED: network not found - it may be turned off, "
+                               "out of range, or the name is misspelled.");
+                else
+                    CLOG(base, "FAILED to start the connection: %s.",
+                         (ULONG)setssid_status_str(pe->e_Status));
+                ReportEvents(unit, S2EVENT_ERROR);
+            }
+            break;
+
+        case BRCMF_E_PSK_SUP:
+            /* Firmware internal-supplicant 4-way handshake progress/result. */
+            CLOG(base, "Checking Wi-Fi password: %s.",
+                 (ULONG)sup_status_str(pe->e_Status));
+            if (pe->e_Status == 6)      /* WLC_SUP_KEYED: association good */
+            {
+                base->w_RejoinBlocked = 0;
+                base->w_RejoinAttempts = 0;
+                base->w_RejoinInFlight = 0;
+                base->w_RejoinMisses = 0;
+                base->w_SupKeyed = 1;
+                ReportConnectIfReady(base, unit);
+            }
+            if (pe->e_Status == 7)      /* WLC_SUP_TIMEOUT */
+            {
+                base->w_RejoinBlocked = 1;      /* wrong password: no retry */
+                ReportEvents(unit, S2EVENT_ERROR);
+            }
+            break;
+
+        case BRCMF_E_DEAUTH:
+        case BRCMF_E_DEAUTH_IND:
+            if (pe->e_Reason == 15)
+            {
+                CLOG(base, "FAILED: wrong Wi-Fi password "
+                           "(the access point rejected the key).");
+                base->w_RejoinBlocked = 1;
+            }
+            else
+            {
+                CLOG(base, "The access point disconnected us: %s.",
+                     (ULONG)reason_str(pe->e_Reason));
+                unkeyed_hint(base);
+                if (ArmRejoin(base))
+                    break;              /* recovering: don't alarm the stack */
+            }
+            ReportEvents(unit, S2EVENT_ERROR);
+            break;
+
         case BRCMF_E_DISASSOC:
+        case BRCMF_E_DISASSOC_IND:
+            if (pe->e_Reason == 15)
+            {
+                CLOG(base, "FAILED: wrong Wi-Fi password "
+                           "(security handshake failed).");
+                base->w_RejoinBlocked = 1;
+                ReportEvents(unit, S2EVENT_ERROR);
+            }
+            else
+            {
+                CLOG(base, "The access point dropped the connection: %s.",
+                     (ULONG)reason_str(pe->e_Reason));
+                unkeyed_hint(base);
+                ArmRejoin(base);
+            }
             D(bug("[WiFi] E_DISASSOC\n"));
             {
                 UBYTE *p = (APTR)pe;
@@ -677,15 +1083,38 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
         case BRCMF_E_LINK:
             if (pe->e_Reason)
             {
+                CLOG(base, "Wi-Fi DISCONNECTED: %s.", (ULONG)reason_str(pe->e_Reason));
                 D(bug("[WiFi] E_LINK down\n"));
                 unit->wu_Flags &= ~IFF_CONNECTED;
-                ReportEvents(unit, S2EVENT_DISCONNECT);
+                base->w_ConnectReported = 0;    /* the next link-up reports again */
+
+                /* Auto-rejoin catch-all for drops that arrive without a
+                 * deauth/disassoc (e.g. beacon loss).  The kick events above
+                 * already armed it in the AP-initiated case; ArmRejoin is
+                 * idempotent while a retry is pending.  While recovering,
+                 * hold back the DISCONNECT report -- Miami answers it by
+                 * taking the interface down for good. */
+                if (!(pe->e_Reason != 15 && ArmRejoin(base)))
+                    ReportEvents(unit, S2EVENT_DISCONNECT);
             }
             else
             {
+                CLOG(base, "Wi-Fi CONNECTED.");
                 D(bug("[WiFi] E_LINK up\n"));
                 unit->wu_Flags |= IFF_CONNECTED;
-                ReportEvents(unit, S2EVENT_CONNECT);
+                ReportConnectIfReady(base, unit);  /* CONNECT once the join is complete */
+
+                /* Link restored: cancel any armed retry.  Open networks have
+                 * no handshake to confirm, so link-up is already success and
+                 * refills the retry budget (WPA waits for PSK_SUP KEYED). */
+                base->w_RejoinPending = 0;
+                base->w_RejoinTimeValid = 0;
+                if (base->w_NetworkConfig.nc_KeyMgmt != NC_KEYMGMT_WPA_PSK)
+                {
+                    base->w_RejoinAttempts = 0;
+                    base->w_RejoinInFlight = 0;
+                    base->w_RejoinMisses = 0;
+                }
             }
             break;
 
@@ -706,6 +1135,22 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
     }
 }
 
+#ifdef WIFI_TRACE
+/* TX-path trace (build.py --trace), one line a second while writes wait:
+ * s sent frames, p wake-ups with writes queued, nc of those with no data
+ * credit, w credit window min-max, rx frames read, fc frames carrying a
+ * non-zero SDPCM flow-control byte / last byte / changes, k wake-ups by
+ * poller/tick/control, d tick (us), pollDead+pollAsleep, h last host
+ * mailbox word / FC-change interrupts. */
+extern ULONG wifi_trace_hmb_last, wifi_trace_fcint;
+static ULONG tr_rx, tr_fcf, tr_fclast, tr_fcchg, tr_pend, tr_nocred, tr_sent;
+static ULONG tr_wmin = 255, tr_wmax, tr_wpoll, tr_wtick, tr_wctrl, tr_t0;
+/* IPv4 frames dropped because no CMD_READ was queued (counted by the driver
+ * as "unknown type"), per second and in total; the first ones are logged. */
+static ULONG tr_orph4, tr_orph4_total;
+static ULONG tr_fchold;     /* wake-ups whose data was held by flow control */
+#endif
+
 ULONG ProcessPacket(struct SDIO *sdio, struct Packet *pkt)
 {
     struct ExecBase *SysBase = sdio->s_SysBase;
@@ -722,6 +1167,22 @@ ULONG ProcessPacket(struct SDIO *sdio, struct Packet *pkt)
 
     /* Update max sequence number at transfer */
     sdio->s_MaxTXSeq = pkt->c_MaxSeq;
+#ifdef WIFI_FC_HOLD
+    /* The firmware's per-frame flow-control byte (brcmfmac: bus->flowcontrol,
+     * one bit per precedence).  While it is set the firmware has no room for
+     * data and drops what it gets; data waits, control frames still go out. */
+    sdio->s_TxFlowCtl = pkt->c_FlowControl;
+#endif
+#ifdef WIFI_TRACE
+    tr_rx++;
+    if (pkt->c_FlowControl)
+        tr_fcf++;
+    if (pkt->c_FlowControl != tr_fclast)
+    {
+        tr_fcchg++;
+        tr_fclast = pkt->c_FlowControl;
+    }
+#endif
 
     switch(pkt->c_ChannelFlag)
     {
@@ -741,6 +1202,28 @@ ULONG ProcessPacket(struct SDIO *sdio, struct Packet *pkt)
                 // Data back into the message and reply it
                 if (c->c_ID == cmd->c_ID)
                 {
+#ifdef WIFI_INJECT_DROP
+                    /* TEST build only (build.py --inject-drop, 31.10.2026): throw away
+                     * the first answer to SET bus:rxglom of this load, as in the 30.10
+                     * hang, so the 1.9 timeout + bring-up retry must recover from it. */
+                    {
+                        static UBYTE injDone;
+                        const char *vn = (const char *)(c + 1);
+                        const char *want = "bus:rxglom";
+                        int k = 0;
+                        if (!injDone && LE32(c->c_Command) == BRCMF_C_SET_VAR)
+                        {
+                            while (want[k] && vn[k] == want[k]) k++;
+                            if (want[k] == 0 && vn[k] == 0)
+                            {
+                                injDone = 1;
+                                CLOG(sdio->s_WiFiBase, "TEST: answer to bus:rxglom id %ld dropped",
+                                     (ULONG)LE16(cmd->c_ID));
+                                break;
+                            }
+                        }
+                    }
+#endif
                     // Message match. Remove it from wait list.
                     Remove(&m->pm_Message.mn_Node);
 
@@ -798,10 +1281,25 @@ ULONG ProcessPacket(struct SDIO *sdio, struct Packet *pkt)
         
         case SDPCM_DATA_CHANNEL:
         {
-            UBYTE *frame = (APTR)&buffer[pkt->c_DataOffset + 4];
-            ULONG frameLength = pktLen - pkt->c_DataOffset - 4;
+            /* c_DataOffset+4 must fit inside pktLen.  On a malformed or runt
+             * glom sub-frame it can exceed pktLen, and because both are
+             * unsigned the length subtraction underflows to ~4 GB.  Under the
+             * MNI front-end that bogus length is announced straight to Miami,
+             * whose mbuf layer then panics ("mtocl called with invalid
+             * address").  Drop such a sub-frame instead of forwarding it. */
+            ULONG dataStart = pkt->c_DataOffset + 4;
 
-            ProcessDataPacket(sdio, frame, frameLength);
+            if (pktLen > dataStart)
+            {
+                UBYTE *frame = (APTR)&buffer[dataStart];
+                ULONG frameLength = pktLen - dataStart;
+
+                /* the receiver's tick and poller run fast for frames addressed to us */
+                if ((frame[0] & 0x01) == 0)
+                    sdio->s_RxUnicast = 1;
+
+                ProcessDataPacket(sdio, frame, frameLength);
+            }
 
             break;
         }
@@ -811,6 +1309,162 @@ ULONG ProcessPacket(struct SDIO *sdio, struct Packet *pkt)
 }
 
 int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE count);
+
+/*
+ * THE POLLER (after Tinic Uro's WiFiPi fork, commits 7f98752 / f97a098).
+ * On Emu68 every interrupt costs an exception round trip, and a timer tick
+ * sees a frame up to a tick late.  This task runs at the lowest priority --
+ * it only gets the CPU when nothing else wants it -- and reads the card's
+ * interrupt status in the SDIO host, one register read.  The moment the
+ * line is up, or a queued write has waited POLL_WRITE_US with TX credit
+ * free, it signals the receiver and waits; the receiver drains the card and
+ * pokes it back.  After POLL_GRACE_US without traffic it sleeps until the
+ * receiver sees traffic again.  The timer tick stays: it wakes everything
+ * when the machine was idle.
+ */
+static inline ULONG PollClock(void)
+{
+    return LE32(*(volatile ULONG *)0xf2003004);     /* BCM system timer CLO, 1 MHz */
+}
+
+/* Data TX credit as the receiver's TX block computes it: the firmware's
+ * window above the control-path reserve (a wrapped window counts as none). */
+static inline BOOL PollTxCredit(struct SDIO *sdio)
+{
+    UBYTE window = (UBYTE)(sdio->s_MaxTXSeq - sdio->s_TXSeq);
+    if (window & 0x80)
+        window = 0;
+#ifdef WIFI_FC_HOLD
+    if (sdio->s_TxFlowCtl)
+        return FALSE;
+#endif
+    return window > TXCTL_CREDITS;
+}
+
+/* Entered by AddTask() with its argument pushed on the initial stack. */
+static void PacketPoller(struct SDIO *sdio)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    BYTE sig = AllocSignal(-1);
+    ULONG got;
+
+    if (sig < 0)
+    {
+        /* under Forbid to the end: see the exit below */
+        Forbid();
+        sdio->s_PollTask = NULL;
+        Signal(sdio->s_ReceiverTask, 1UL << sdio->s_PollSignal);
+        return;
+    }
+    sdio->s_PollWake = 1UL << sig;
+
+    for (;;)
+    {
+        sdio->s_PollAsleep = TRUE;
+        got = Wait(SIGBREAKF_CTRL_C | sdio->s_PollWake);
+        sdio->s_PollAsleep = FALSE;
+        if (got & SIGBREAKF_CTRL_C)
+            break;
+
+        ULONG since = PollClock();
+        ULONG queued = 0;       /* when the first waiting write was seen, 0 = none */
+        for (;;)
+        {
+            BOOL send = FALSE;
+
+            if (!IsMsgPortEmpty(sdio->s_SenderPort) && PollTxCredit(sdio))
+            {
+                ULONG now = PollClock();
+
+                if (queued == 0)
+                    queued = now ? now : 1;
+                else if ((ULONG)(now - queued) >= POLL_WRITE_US)
+                    send = TRUE;
+            }
+            else
+                queued = 0;
+
+            if (sdio_card_asserting(sdio) || send)
+            {
+                queued = 0;
+                /* asleep BEFORE the Signal: the receiver outranks this task
+                   and may run to its PokePoller before the next line here */
+                sdio->s_PollAsleep = TRUE;
+                Signal(sdio->s_ReceiverTask, 1UL << sdio->s_PollSignal);
+                got = Wait(SIGBREAKF_CTRL_C | sdio->s_PollWake);
+                sdio->s_PollAsleep = FALSE;
+                if (got & SIGBREAKF_CTRL_C)
+                    goto out;
+                since = PollClock();
+                continue;
+            }
+            if ((ULONG)(PollClock() - since) > POLL_GRACE_US)
+                break;
+        }
+    }
+out:
+    FreeSignal(sig);
+    /*
+     * The receiver waits for this Signal, then finishes, and Expunge may
+     * unload this code at once.  At priority -128 this task would only get
+     * back to the rest of the function (and its return into exec, which
+     * removes it) when the CPU is idle -- possibly after the segment is gone.
+     * So the tail runs under Forbid: no other task runs until exec has
+     * removed this one, which also ends the Forbid (RKRM Libraries: Forbid,
+     * then reply, so the code "may be terminated and its code unloaded").
+     */
+    Forbid();
+    sdio->s_PollWake = 0;
+    sdio->s_PollTask = NULL;
+    Signal(sdio->s_ReceiverTask, 1UL << sdio->s_PollSignal);
+}
+
+static void StartPoller(struct SDIO *sdio)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    struct Task *task = AllocMem(sizeof(struct Task), MEMF_PUBLIC | MEMF_CLEAR);
+    struct MemList *ml = AllocMem(sizeof(struct MemList) + sizeof(struct MemEntry), MEMF_PUBLIC | MEMF_CLEAR);
+    ULONG *stack = AllocMem(POLL_STACKSIZE * sizeof(ULONG), MEMF_PUBLIC | MEMF_CLEAR);
+    static const char task_name[] = "WiFiPi Poller";
+
+    if (task == NULL || ml == NULL || stack == NULL)
+    {
+        if (task) FreeMem(task, sizeof(struct Task));
+        if (ml) FreeMem(ml, sizeof(struct MemList) + sizeof(struct MemEntry));
+        if (stack) FreeMem(stack, POLL_STACKSIZE * sizeof(ULONG));
+        return;
+    }
+
+    ml->ml_NumEntries = 2;
+    ml->ml_ME[0].me_Un.meu_Addr = task;
+    ml->ml_ME[0].me_Length = sizeof(struct Task);
+    ml->ml_ME[1].me_Un.meu_Addr = &stack[0];
+    ml->ml_ME[1].me_Length = POLL_STACKSIZE * sizeof(ULONG);
+
+    task->tc_UserData = sdio;
+    task->tc_SPLower = &stack[0];
+    task->tc_SPUpper = &stack[POLL_STACKSIZE];
+    stack = (ULONG *)task->tc_SPUpper;
+    *--stack = (ULONG)sdio;
+    task->tc_SPReg = stack;
+    task->tc_Node.ln_Name = (char *)task_name;
+    task->tc_Node.ln_Type = NT_TASK;
+    task->tc_Node.ln_Pri = POLL_PRIORITY;
+    _NewList((struct MinList *)&task->tc_MemEntry);
+    AddHead(&task->tc_MemEntry, &ml->ml_Node);
+
+    sdio->s_PollTask = task;
+    AddTask(task, (APTR)PacketPoller, NULL);
+}
+
+/* Wake the poller if it sleeps: one Signal() per burst, not per frame */
+static inline void PokePoller(struct SDIO *sdio)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+
+    if (sdio->s_PollTask != NULL && sdio->s_PollAsleep && sdio->s_PollWake != 0)
+        Signal(sdio->s_PollTask, sdio->s_PollWake);
+}
 
 void PacketReceiver(struct SDIO *sdio, struct Task *caller)
 {
@@ -859,6 +1513,23 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
         return;
     }
 
+    /* For GetSysTime in the auto-rejoin poll below; published in WiFiBase so
+     * ArmRejoin (called from ProcessEvent, i.e. this very task) can stamp the
+     * retry deadline at the kick event itself. */
+    struct TimerBase *TimerBase = (struct TimerBase *)tr->tr_node.io_Device;
+    WiFiBase->w_TimerBase = TimerBase;
+
+    /* The idle tick's request: the VBLANK unit, same port.  One of the two
+       is outstanding at any time; `cur' says which.  Without it the idle
+       tick simply uses the MICROHZ request. */
+    struct timerequest *trv = (struct timerequest *)CreateIORequest(port, sizeof(struct timerequest));
+    if (trv != NULL && OpenDevice((CONST_STRPTR)"timer.device", UNIT_VBLANK, &trv->tr_node, 0))
+    {
+        DeleteIORequest(&trv->tr_node);
+        trv = NULL;
+    }
+    struct timerequest *cur = tr;
+
     // Set up receiver task pointer in SDIO
     sdio->s_ReceiverTask = FindTask(NULL);
 
@@ -867,13 +1538,36 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
     sdio->s_SenderPort = sender;
     sdio->s_CtrlWaitList = &ctrlWaitList;
 
+    /* The card-line poller.  The card's interrupt status is exposed (never
+       routed to an ARM interrupt) and serviced on every wake-up below. */
+    ULONG pollMask = 0;
+    ULONG pollEmpty = 0;        // consecutive poller wake-ups that found no frame
+    BOOL  pollDead = FALSE;     // a line that stays up with nothing behind it: poller retired
+    sdio_card_int_expose(sdio);
+    sdio->s_PollSignal = AllocSignal(-1);
+    if (sdio->s_PollSignal >= 0)
+    {
+        StartPoller(sdio);
+        if (sdio->s_PollTask != NULL)
+            pollMask = 1UL << sdio->s_PollSignal;
+        else
+        {
+            FreeSignal(sdio->s_PollSignal);
+            sdio->s_PollSignal = -1;
+        }
+    }
+
     // Signal caller that we are done with setup
     Signal(caller, SIGBREAKF_CTRL_C);
 
-    tr->tr_node.io_Command = TR_ADDREQUEST;
-    tr->tr_time.tv_sec = waitDelay / 1000000;
-    tr->tr_time.tv_micro = waitDelay % 1000000;
-    SendIO(&tr->tr_node);
+    cur = tr;
+    cur->tr_node.io_Command = TR_ADDREQUEST;
+    cur->tr_time.tv_sec = waitDelay / 1000000;
+    cur->tr_time.tv_micro = waitDelay % 1000000;
+    SendIO(&cur->tr_node);
+
+    /* when this station last sent or was sent to; the tick slows after PACKET_QUIET_US */
+    ULONG lastTraffic = PollClock();
 
     // Clear PACKET_INITIAL_FETCH_SIZE bytes of RX buffer
     UBYTE *buffer = sdio->s_RXBuffer;
@@ -886,11 +1580,92 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
     {
         UBYTE gotTransfer = 0;
         UBYTE sendTransfer = 0;
+        sdio->s_RxUnicast = 0;
 
-        ULONG sigSet = Wait(SIGBREAKF_CTRL_C | 
+        ULONG sigSet = Wait(SIGBREAKF_CTRL_C |
                             (1 << port->mp_SigBit) |
-                            (1 << ctrl->mp_SigBit));
-       
+                            (1 << ctrl->mp_SigBit) |
+                            pollMask);
+#ifdef WIFI_TRACE
+        if (sigSet & pollMask) tr_wpoll++;
+        if (sigSet & (1 << port->mp_SigBit)) tr_wtick++;
+        if (sigSet & (1 << ctrl->mp_SigBit)) tr_wctrl++;
+#endif
+
+#ifdef WIFI_MNI
+        /* Fire any deferred MNI TX completions (cbTxDone) from this task
+         * context — never from inside MNI_13 (that crashes MiamiDx). */
+        { extern void mni_tx_poll(struct SDIO *sdio); mni_tx_poll(sdio); }
+        /* Fire a pending scan-while-online request (LVO -150) here too: the
+         * escan trigger uses S_LOCK-free async commands and must run in this
+         * task, not the requesting tool's. */
+        { extern void mni_scan_poll(struct SDIO *sdio); mni_scan_poll(sdio); }
+#endif
+
+        /* Deferred auto-rejoin (armed by ProcessEvent on link-down).  It must
+         * fire here and not in ProcessEvent itself: ProcessEvent runs in this
+         * very task, and blocking control commands are replied by this loop
+         * (issuing one there would deadlock).  The async setter is the same
+         * S_LOCK-free path the escan trigger uses.  The idle tick
+         * (PACKET_WAIT_DELAY_IDLE, VBLANK) is the longest wait, so the
+         * deadline is polled every few tens of ms while a retry is pending. */
+        if (WiFiBase->w_RejoinPending)
+        {
+            struct timeval now;
+            GetSysTime(&now);
+            if (!WiFiBase->w_RejoinTimeValid)
+            {
+                /* Fallback only: ArmRejoin normally stamped the deadline. */
+                WiFiBase->w_RejoinTime = now;
+                WiFiBase->w_RejoinTime.tv_secs += WiFiBase->w_RejoinDelay;
+                WiFiBase->w_RejoinTimeValid = 1;
+            }
+            else if (now.tv_secs > WiFiBase->w_RejoinTime.tv_secs ||
+                     (now.tv_secs == WiFiBase->w_RejoinTime.tv_secs &&
+                      now.tv_micro >= WiFiBase->w_RejoinTime.tv_micro))
+            {
+                /* Grace period over: re-issue the saved join.  Security state
+                 * (sup_wpa, PMK, wsec, wpa_auth) persists in the firmware, so
+                 * the join alone restarts auth/assoc + the 4-way handshake.
+                 * The logged time is measured drop->now, so the log itself
+                 * verifies the grace behaves as configured. */
+                LONG w10 = (LONG)(now.tv_secs -
+                                  (WiFiBase->w_RejoinTime.tv_secs -
+                                   WiFiBase->w_RejoinDelay)) * 10 +
+                           ((LONG)now.tv_micro -
+                            (LONG)WiFiBase->w_RejoinTime.tv_micro) / 100000;
+                WiFiBase->w_RejoinPending = 0;
+                WiFiBase->w_RejoinTimeValid = 0;
+                if (WiFiBase->w_RejoinMisses == 0)
+                {
+                    /* Fast phase (the persistent phase logs when it arms). */
+                    WiFiBase->w_RejoinAttempts++;
+                    CLOG(WiFiBase, "Reconnecting (attempt %ld of %ld, %ld.%ld s "
+                         "after the drop)...",
+                         (ULONG)WiFiBase->w_RejoinAttempts, (ULONG)WIFI_REJOIN_MAX,
+                         (ULONG)(w10 / 10), (ULONG)(w10 % 10));
+                }
+                WiFiBase->w_RejoinInFlight = 1;
+                WiFiBase->w_RejoinFiredAt = now;
+                PacketSetVarAsync(sdio, "join", &WiFiBase->w_RejoinParams,
+                                  sizeof(struct ExtJoinParams));
+            }
+        }
+        else if (WiFiBase->w_RejoinInFlight)
+        {
+            /* Watchdog: a retry join that produced no result event at all is
+             * written off, so a silent firmware never ends the recovery. */
+            struct timeval now;
+            GetSysTime(&now);
+            if ((LONG)(now.tv_secs - WiFiBase->w_RejoinFiredAt.tv_secs) >=
+                WIFI_REJOIN_WATCHDOG_SECS)
+            {
+                WiFiBase->w_RejoinInFlight = 0;
+                CLOG(WiFiBase, "No answer to the reconnect attempt.");
+                RejoinBackoff(WiFiBase);
+            }
+        }
+
         // Signal from control message port?
         if (sigSet & (1 << ctrl->mp_SigBit))
         {
@@ -901,9 +1676,13 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             {
                 // Put message in the control wait list
                 AddTail((struct List*)&ctrlWaitList, &msg->pm_Message.mn_Node);
+                /* send time, for the firmware-command timeout further down */
+                GetSysTime(&msg->pm_SentAt);
 
                 // Send out the control packet
                 sdio->SendPKT((APTR)&msg->pm_PacketHeader[0], LE16(msg->pm_PacketHeader[0].p_Length), sdio);
+                /* its answer is wanted at the fast tick, not the idle one */
+                sendTransfer = TRUE;
             }
         }
 
@@ -913,10 +1692,47 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             struct IOSana2Req *ioList[32];
             struct IOSana2Req *msg;
             ULONG ioCount = 0;
-            UBYTE maxCount;
+            UBYTE window, maxCount;
 
-            maxCount = sdio->s_MaxTXSeq - sdio->s_TXSeq;
-            
+            /* Data may use only the credits above the control-path reserve, so
+             * the firmware's window never hits zero on data alone (that starves
+             * control frames and wedges the link).  Also, if the high bit is set
+             * the window has gone "negative" (tx_seq ran ahead of tx_max) — a
+             * wrapped/invalid value; brcmfmac's data_ok() treats that as zero
+             * too, else we would read it as a huge credit count and overshoot. */
+            window   = (UBYTE)(sdio->s_MaxTXSeq - sdio->s_TXSeq);
+            if (window & 0x80)
+                window = 0;
+            maxCount = (window > TXCTL_CREDITS) ? (UBYTE)(window - TXCTL_CREDITS) : 0;
+#ifdef WIFI_TRACE
+            if (sender->mp_MsgList.lh_TailPred != (struct Node *)&sender->mp_MsgList)
+            {
+                tr_pend++;
+                if (!maxCount)
+                    tr_nocred++;
+            }
+            if (window < tr_wmin) tr_wmin = window;
+            if (window > tr_wmax) tr_wmax = window;
+#endif
+#ifdef WIFI_FC_HOLD
+            if (sdio->s_TxFlowCtl && maxCount)
+            {
+                maxCount = 0;
+#ifdef WIFI_TRACE
+                tr_fchold++;
+#endif
+            }
+#endif
+
+            /* Keep the receiver polling fast whenever TX is PENDING, even if the
+             * credit window is momentarily at/below the reserve.  Otherwise a
+             * brief RX/ACK gap leaves sendTransfer unset, waitDelay grows, the
+             * wake rate collapses (~10x), and TX spirals into a crawl deep in a
+             * sustained upload even though requests are queued and credits are
+             * available.  (mp_MsgList non-empty = requests waiting to send.) */
+            if (sender->mp_MsgList.lh_TailPred != (struct Node *)&sender->mp_MsgList)
+                sendTransfer = TRUE;
+
             /* Make sure we have place in TX */
             if (maxCount)
             {
@@ -927,6 +1743,9 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
 
                     // Put the packet into an array. It will be used later to construct Glom frame
                     ioList[ioCount++] = msg;
+#ifdef WIFI_TRACE
+                    tr_sent++;
+#endif
 
                     if (--maxCount == 0)
                     {
@@ -977,7 +1796,10 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             }
         }
 
-        /* If no scan request is in progress start another one (if needed) */
+#ifndef WIFI_MNI
+        /* SANA-II background scan: driven by S2_GETNETWORKS via wu_ScanQueue,
+         * which only the unit task creates.  The MNI build has no unit task
+         * (wu_ScanQueue is NULL), so this would GetMsg(NULL) and crash. */
         if (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_ScanRequest == NULL)
         {
             struct IOSana2Req *io = (struct IOSana2Req *)GetMsg(WiFiBase->w_Unit->wu_ScanQueue);
@@ -986,40 +1808,71 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                 StartNetworkScan(io);
             }
         }
+#endif
 
-        // Signal from timer.device or from control message port?
-        // Both are great occasions to test if some data is pending
-        if (sigSet & ((1 << port->mp_SigBit) | (1 << ctrl->mp_SigBit)))
+        // Signal from timer.device, the control port or the poller?
+        // All are occasions to look for pending data
+        if (sigSet & ((1 << port->mp_SigBit) | (1 << ctrl->mp_SigBit) | pollMask))
         {
-            if (sigSet & (1 << ctrl->mp_SigBit))
+            BOOL timerEvent = (sigSet & (1 << port->mp_SigBit)) ? TRUE : FALSE;
+            BOOL timerReady = FALSE;
+
+            /* A control request wants its answer looked for now, so take the
+               tick back first; it is re-armed (fast) below. */
+            if ((sigSet & (1 << ctrl->mp_SigBit)) && !timerEvent)
             {
-                AbortIO(&tr->tr_node);
-                WaitIO(&tr->tr_node);
+                AbortIO(&cur->tr_node);
+                WaitIO(&cur->tr_node);
+                timerReady = TRUE;
             }
+
+            /* The card's interrupt status is sticky and, once exposed, the
+               firmware expects it serviced; clear it whenever the line is up,
+               whatever woke us, and BEFORE the frames are read. */
+            if (sdio_card_asserting(sdio))
+                sdio_service_card(sdio);
 
             sdio->RecvPKT(buffer, PACKET_INITIAL_FETCH_SIZE, sdio);
 
             /* Update gotTransfer flag if it wasn't set already */
             gotTransfer = LE16(pkt->p_Length) != 0;
 
-            if (sigSet & (1 << port->mp_SigBit))
+            if (timerEvent)
             {
                 // Check if IO really completed. If yes, remove it from the queue
-                if (CheckIO(&tr->tr_node))
+                if (CheckIO(&cur->tr_node))
                 {
-                    WaitIO(&tr->tr_node);
+                    WaitIO(&cur->tr_node);
+                    timerReady = TRUE;
                 }
-            
-                if (gotTransfer || sendTransfer)
+            }
+
+            /* A completed tick and one aborted for a control request both
+               need a successor; a stale port signal does not. */
+            if (timerReady)
+            {
+                if (gotTransfer || sendTransfer || !IsMsgPortEmpty(sender))
                 {
                     waitDelay = PACKET_WAIT_DELAY_MIN;
+                    waitDelayTimeout = PACKET_WAIT_DELAY_MAX / PACKET_WAIT_DELAY_MIN;
+                }
+                else if ((ULONG)(PollClock() - lastTraffic) > PACKET_QUIET_US)
+                {
+                    waitDelay = PACKET_WAIT_DELAY_IDLE;
+                    waitDelayTimeout = 1;
+                }
+                else if (waitDelay > PACKET_WAIT_DELAY_MAX)
+                {
+                    /* traffic came back under the poller: the fast tick again */
+                    waitDelay = PACKET_WAIT_DELAY_MAX;
+                    waitDelayTimeout = 1;
                 }
                 else
                 {
                     if (waitDelayTimeout)
                     {
                         waitDelayTimeout--;
-                    } 
+                    }
                     else if (waitDelay < PACKET_WAIT_DELAY_MAX)
                     {
                         waitDelay <<= 2;
@@ -1028,80 +1881,184 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                     }
                 }
 
-                // Fire new IORequest
-                tr->tr_node.io_Command = TR_ADDREQUEST;
-                tr->tr_time.tv_sec = waitDelay / 1000000;
-                tr->tr_time.tv_micro = waitDelay % 1000000;
-                SendIO(&tr->tr_node);
+                // Fire new IORequest: the VBLANK one for the idle tick
+                cur = (waitDelay >= PACKET_WAIT_DELAY_IDLE && trv != NULL) ? trv : tr;
+                cur->tr_node.io_Command = TR_ADDREQUEST;
+                cur->tr_time.tv_sec = waitDelay / 1000000;
+                cur->tr_time.tv_micro = waitDelay % 1000000;
+                SendIO(&cur->tr_node);
             }
 
             if (gotTransfer)
             {
-                UWORD pktLen = LE16(pkt->p_Length);
-                UWORD pktChk = LE16(pkt->c_ChkSum);
-                
-                if ((pktChk | pktLen) == 0xffff)
+                /*
+                 * Drain (after Tinic Uro's WiFiPi fork, commit b3a4653).  One
+                 * SDPCM frame per wake-up was the rule; the chip queues more
+                 * as soon as traffic flows (at 27 Mbit/s in, a third of the
+                 * wake-ups that found a frame found several, up to 29) and
+                 * every extra frame waited for another wake-up.  Ask again
+                 * until the header read comes back empty; bounded so a flood
+                 * cannot starve the control port.
+                 */
+                ULONG burst = 0;
+
+                for (;;)
                 {
-                    // Until now we have fetched PACKET_INITIAL_FETCH_SIZE bytes only. If packet length is larger, fetch 
-                    // the rest now
-                    if (pktLen > PACKET_INITIAL_FETCH_SIZE)
-                    {
-                        sdio->RecvPKT(&buffer[PACKET_INITIAL_FETCH_SIZE], pktLen - PACKET_INITIAL_FETCH_SIZE, sdio);
-                    }
+                    UWORD pktLen = LE16(pkt->p_Length);
+                    UWORD pktChk = LE16(pkt->c_ChkSum);
 
-                    if ((pkt->c_ChannelFlag & 15) == SDPCM_GLOM_CHANNEL)
+                    if ((pktChk | pktLen) == 0xffff)
                     {
-                        if (pkt->c_ChannelFlag & 0x80)
+                        // Until now we have fetched PACKET_INITIAL_FETCH_SIZE bytes only. If packet length is larger, fetch
+                        // the rest now
+                        if (pktLen > PACKET_INITIAL_FETCH_SIZE)
                         {
-                            // Announcment of large frame
+                            sdio->RecvPKT(&buffer[PACKET_INITIAL_FETCH_SIZE], pktLen - PACKET_INITIAL_FETCH_SIZE, sdio);
                         }
-                        else
+
+                        if ((pkt->c_ChannelFlag & 15) == SDPCM_GLOM_CHANNEL)
                         {
-                            ULONG pos = pkt->c_DataOffset;
-
-                            while(pos < pktLen)
+                            if (pkt->c_ChannelFlag & 0x80)
                             {
-                                struct Packet *epkt = (APTR)&buffer[pos];
+                                // Announcment of large frame
+                            }
+                            else
+                            {
+                                ULONG pos = pkt->c_DataOffset;
 
-                                ULONG processed = ProcessPacket(sdio, epkt);
+                                while(pos < pktLen)
+                                {
+                                    struct Packet *epkt = (APTR)&buffer[pos];
 
-                                if (processed == 0)
-                                {
-                                    D(bug("[WiFi] Last glom element\n"));
-                                    break;
-                                }
-                                else if (processed == 0xffffffff)
-                                {
-                                    D(bug("[WiFi] Frame error\n"));
-                                    break;
-                                }
-                                else
-                                {
-                                    pos += processed;
-                                    pos = (pos + 3) & ~3;
+                                    ULONG processed = ProcessPacket(sdio, epkt);
+
+                                    if (processed == 0)
+                                    {
+                                        D(bug("[WiFi] Last glom element\n"));
+                                        break;
+                                    }
+                                    else if (processed == 0xffffffff)
+                                    {
+                                        D(bug("[WiFi] Frame error\n"));
+                                        break;
+                                    }
+                                    else
+                                    {
+                                        pos += processed;
+                                        pos = (pos + 3) & ~3;
+                                    }
                                 }
                             }
                         }
+                        else
+                        {
+                            ProcessPacket(sdio, pkt);
+                        }
+
+                        // Mark that we have the transfer, we will wait for next one a bit shorter
+                        gotTransfer = 1;
                     }
                     else
                     {
-                        ProcessPacket(sdio, pkt);
+                        D(bug("[WiFi.RECV] Garbage received. Data:\n"));
+                        for (int i=0; i < 256; i++)
+                        {
+                            if (i % 16 == 0)
+                                bug("[WiFi]  ");
+                            bug(" %02lx", buffer[i]);
+                            if (i % 16 == 15)
+                                bug("\n");
+                        }
                     }
 
-                    // Mark that we have the transfer, we will wait for next one a bit shorter
-                    gotTransfer = 1;
+                    if (++burst >= 64)
+                        break;
+                    sdio->RecvPKT(buffer, PACKET_INITIAL_FETCH_SIZE, sdio);
+                    if (LE16(pkt->p_Length) == 0)
+                        break;
                 }
-                else
+            }
+
+            /*
+             * Traffic: the poller watches the line for the next POLL_GRACE_US.
+             * The line is up for credits and mailbox events too, so an empty
+             * poll wake-up is normal; a line STILL up after the clear for
+             * sixteen wake-ups running with nothing read is a status the clear
+             * does not reach and would have the two tasks chase each other --
+             * the poller is retired and the tick carries on alone.
+             */
+            if (sigSet & pollMask)
+                pollEmpty = (!gotTransfer && sdio_card_asserting(sdio)) ? pollEmpty + 1 : 0;
+            if (pollEmpty >= 16)
+                pollDead = TRUE;
+            /* a frame for this station or one sent is traffic; a broadcast
+               the LAN made is not, and does not start the poller either */
+            if (sdio->s_RxUnicast || sendTransfer)
+                lastTraffic = PollClock();
+            if (!pollDead && (sdio->s_RxUnicast || sendTransfer || (sigSet & pollMask)))
+                PokePoller(sdio);
+#ifdef WIFI_TRACE
+            {
+                ULONG trNow = PollClock();
+
+                if ((ULONG)(trNow - tr_t0) >= 1000000)
                 {
-                    D(bug("[WiFi.RECV] Garbage received. Data:\n"));
-                    for (int i=0; i < 256; i++)
-                    {
-                        if (i % 16 == 0)
-                            bug("[WiFi]  ");
-                        bug(" %02lx", buffer[i]);
-                        if (i % 16 == 15)
-                            bug("\n");
-                    }
+                    if (tr_pend)
+                        TRACE(WiFiBase, "tx s%ld p%ld nc%ld w%ld-%ld rx%ld fc%ld/%lx k%ld/%ld/%ld d%ld %ld%ld h%lx/%ld o%ld",
+                              tr_sent, tr_pend, tr_nocred, tr_wmin, tr_wmax, tr_rx,
+                              tr_fcf, tr_fclast, tr_wpoll, tr_wtick, tr_wctrl,
+                              (ULONG)waitDelay, (ULONG)pollDead, (ULONG)sdio->s_PollAsleep,
+                              wifi_trace_hmb_last, wifi_trace_fcint, tr_orph4);
+#ifdef WIFI_FC_HOLD
+                    if (tr_fchold)
+                        TRACE(WiFiBase, "fc: data held on %ld wake-ups (byte now %lx)",
+                              tr_fchold, (ULONG)sdio->s_TxFlowCtl);
+#endif
+                    tr_fchold = 0;
+                    tr_orph4 = 0;
+                    tr_rx = tr_fcf = tr_fcchg = tr_pend = tr_nocred = tr_sent = 0;
+                    tr_wmax = tr_wpoll = tr_wtick = tr_wctrl = 0;
+                    tr_wmin = 255;
+                    tr_t0 = trNow;
+                }
+            }
+#endif
+        }
+
+        /* Firmware-command timeout (1.9, 31.10.2026).  A synchronous command
+         * waits in WaitPort() for the answer this task replies; one that never
+         * came left its sender waiting for ever (30.10 restart hang: the stack
+         * task in PacketSetVar("bus:rxglom") while this task idled in Wait).
+         * After FWCMD_TIMEOUT_MS the command is written off HERE - only this
+         * task touches ctrlWaitList - and replied with pm_TimedOut set; the
+         * sender returns FWCMD_TIMEOUT.  A late answer matches no listed ID
+         * and ProcessPacket drops it.  Each one is counted and logged. */
+        if (ctrlWaitList.mlh_TailPred != (struct MinNode *)&ctrlWaitList)
+        {
+            struct timeval toNow;
+            struct PacketMessage *to, *toNext;
+            GetSysTime(&toNow);
+            ForeachNodeSafe(&ctrlWaitList, to, toNext)
+            {
+                LONG toMs = (LONG)(toNow.tv_secs - to->pm_SentAt.tv_secs) * 1000 +
+                            ((LONG)toNow.tv_micro - (LONG)to->pm_SentAt.tv_micro) / 1000;
+                if (toMs >= FWCMD_TIMEOUT_MS)
+                {
+                    struct PacketCmd *toc = (APTR)to->pm_PacketData;
+                    struct MsgPort *top = to->pm_Message.mn_ReplyPort;
+                    struct Task *tot = top ? (struct Task *)top->mp_SigTask : NULL;
+                    ULONG toCmd = LE32(toc->c_Command);
+
+                    Remove(&to->pm_Message.mn_Node);
+                    to->pm_TimedOut = 1;
+                    sdio->s_CmdTimeouts++;
+                    /* < CONNLOG_LINELEN with the longest task name seen */
+                    CLOG(WiFiBase, "Firmware timeout #%ld: cmd %ld '%s' id %ld, %ld ms, task '%s'",
+                         sdio->s_CmdTimeouts, toCmd,
+                         (ULONG)((toCmd == BRCMF_C_SET_VAR || toCmd == BRCMF_C_GET_VAR) ? (char *)(toc + 1) : "-"),
+                         (ULONG)LE16(toc->c_ID), (ULONG)toMs,
+                         (ULONG)((tot && tot->tc_Node.ln_Name) ? tot->tc_Node.ln_Name : "?"));
+                    ReplyMsg(&to->pm_Message);
                 }
             }
         }
@@ -1111,17 +2068,55 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
         {
             D(bug("[WiFi.RECV] Quiting receiver loop\n"));
             // Abort timer IO
-            AbortIO(&tr->tr_node);
-            WaitIO(&tr->tr_node);
+            AbortIO(&cur->tr_node);
+            WaitIO(&cur->tr_node);
             break;
         }
     }
 
     D(bug("[WiFi.RECV] Packet receiver is closing now\n"));
+    /* Stop the poller; it signals once more as it goes */
+    if (sdio->s_PollTask != NULL)
+    {
+        Signal(sdio->s_PollTask, SIGBREAKF_CTRL_C);
+        while (sdio->s_PollTask != NULL)
+            Wait(pollMask);
+    }
+    if (sdio->s_PollSignal >= 0)
+    {
+        FreeSignal(sdio->s_PollSignal);
+        sdio->s_PollSignal = -1;
+    }
+
+    if (trv != NULL)
+    {
+        CloseDevice(&trv->tr_node);
+        DeleteIORequest(&trv->tr_node);
+    }
     CloseDevice(&tr->tr_node);
     DeleteIORequest(&tr->tr_node);
     DeleteMsgPort(port);
+    /* 1.9: no sender may be left in WaitPort for an answer that cannot
+     * come any more: write off what is still listed or still queued. */
+    {
+        struct PacketMessage *to, *toNext;
+        ForeachNodeSafe(&ctrlWaitList, to, toNext)
+        {
+            Remove(&to->pm_Message.mn_Node);
+            to->pm_TimedOut = 1;
+            ReplyMsg(&to->pm_Message);
+        }
+        while ((to = (struct PacketMessage *)GetMsg(ctrl)) != NULL)
+        {
+            to->pm_TimedOut = 1;
+            ReplyMsg(&to->pm_Message);
+        }
+    }
     DeleteMsgPort(ctrl);
+    /* Expunge polls this and may unload the code right after: clear it
+       under Forbid so this task is gone before anyone else runs (see the
+       poller's exit) */
+    Forbid();
     sdio->s_ReceiverTask = NULL;
 }
 
@@ -1213,6 +2208,16 @@ void CopyPacket(struct IOSana2Req *io, UBYTE *packet, ULONG packetLength)
     }
 }
 
+#ifdef WIFI_MNI
+/* MNI build: deliver received data frames straight to the Miami client
+ * callbacks (mni_glue.c::mni_rx_deliver), bypassing the SANA-II opener /
+ * read-queue path entirely. */
+void ProcessDataPacket(struct SDIO *sdio, UBYTE *packet, ULONG packetLength)
+{
+    extern void mni_rx_deliver(struct WiFiBase *wb, UBYTE *frame, ULONG frameLen);
+    mni_rx_deliver(sdio->s_WiFiBase, packet, packetLength);
+}
+#else
 void ProcessDataPacket(struct SDIO *sdio, UBYTE *packet, ULONG packetLength)
 {
     struct WiFiBase *WiFiBase = sdio->s_WiFiBase;
@@ -1224,7 +2229,8 @@ void ProcessDataPacket(struct SDIO *sdio, UBYTE *packet, ULONG packetLength)
     // Get destination address and check if it is a multicast
     uint64_t destAddr = ((uint64_t)*(UWORD*)&packet[0] << 32) |
                         *(ULONG*)&packet[2];
-#if 1
+#if 0   /* EAPOL RX frame dump — debug only; bare bug() would spam the Emu68
+           console on every WPA handshake frame even in release builds. */
     if (packetType == 0x888e)
     {
         struct ExecBase *SysBase = WiFiBase->w_SysBase;
@@ -1292,6 +2298,15 @@ void ProcessDataPacket(struct SDIO *sdio, UBYTE *packet, ULONG packetLength)
         if (orphan)
         {
             unit->wu_Stats.UnknownTypesReceived++;
+#ifdef WIFI_TRACE
+            if (packetType == 0x0800)
+            {
+                tr_orph4++;
+                if (++tr_orph4_total <= 40 || (tr_orph4_total & 255) == 0)
+                    TRACE(WiFiBase, "rx: IPv4 frame len %ld dropped, no read queued (#%ld) proto %ld",
+                          packetLength, tr_orph4_total, (ULONG)packet[14 + 9]);
+            }
+#endif
 
             Disable();
             /* Go through all openers and offer orphan packet to anyone asking */
@@ -1311,6 +2326,7 @@ void ProcessDataPacket(struct SDIO *sdio, UBYTE *packet, ULONG packetLength)
         }
     }
 }
+#endif /* WIFI_MNI — ProcessDataPacket */
 
 /*
  * brcmfmac sdio bus specific header
@@ -1419,7 +2435,8 @@ int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE coun
             D(bug("[WiFi] Sending Frame without data, packet type %04lx\n", io->ios2_PacketType));
         }
 
-#if 1
+#if 0   /* EAPOL TX frame dump — debug only; bare bug() would spam the Emu68
+           console on every WPA handshake frame even in release builds. */
         if (io->ios2_PacketType == 0x888e)
         {
             UBYTE *ptr = (UBYTE *)hdr + sizeof(struct PacketHeaderSW) + 4;
@@ -1461,8 +2478,16 @@ int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE coun
     sdio->SendPKT((UBYTE *)pktBase, totalLength, sdio);
 
     for (UBYTE i = 0; i < count; i++) {
+#ifdef WIFI_MNI
+        /* MNI build: these are the driver's synthetic requests, not SANA-II
+         * openers' — complete them via cbTxDone (in this receiver task) and
+         * return them to the MNI TX pool, instead of ReplyMsg. */
+        extern void mni_tx_complete_io(struct IOSana2Req *io);
+        mni_tx_complete_io(ioList[i]);
+#else
         ReplyMsg(&ioList[i]->ios2_Req.io_Message);
         unit->wu_Stats.PacketsSent++;
+#endif
     }
 
     return 1;
@@ -1534,6 +2559,162 @@ int SendDataPacket(struct SDIO *sdio, struct IOSana2Req *io)
 
     return 1;
 }
+
+#ifdef WIFI_MNI
+/* Send a fully-composed Ethernet frame (14-byte header + payload) as a single
+ * SDPCM *glommed* data packet over SDIO.  The RAW, single-item equivalent of
+ * SendGlomDataPacket for the MNI front-end (mni_glue.c), which has no
+ * IOSana2Req.
+ *
+ * CRITICAL: the firmware brings the bus up with txglom enabled (bus:txglom in
+ * wifi_bring_up), so the device's data-TX path *always* uses the glommed
+ * superframe layout — a single non-glom SDPCM packet (the old SendDataPacket
+ * format) is silently DROPPED by the firmware.  That was the DHCP-never-completes
+ * bug: TX appeared to succeed (txdone fired) but the frame never hit the air.
+ * The byte layout below is identical to SendGlomDataPacket for count==1:
+ *
+ *   [PacketHeaderHW 4][GlomHeader 8][PacketHeaderSW 8][BDC 4][eth frame ...]
+ *
+ * packetLength = HW(4)+Glom(8)+SW(8)+BDC(4)+frameLen = frameLen + 24; the outer
+ * HW header carries the (4-byte-aligned) totalLength of the whole superframe.
+ *
+ * S_LOCK protects both the TX sequence counter and the hardware transfer
+ * against the receiver task; s_TXBuffer is free here because the MNI build's
+ * SANA TX drain is inert (nothing queues to s_SenderPort). */
+int SendRawDataPacket(struct SDIO *sdio, const UBYTE *frame, ULONG frameLen)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    UBYTE *base = sdio->s_TXBuffer;
+    struct PacketHeaderHW *hw = (struct PacketHeaderHW *)base;
+    struct GlomHeader     *gh = (struct GlomHeader *)(base + sizeof(struct PacketHeaderHW));
+    struct PacketHeaderSW *sw = (struct PacketHeaderSW *)(base + sizeof(struct PacketHeaderHW)
+                                                               + sizeof(struct GlomHeader));
+    UBYTE *ptr;
+    UWORD packetLength = sizeof(struct PacketHeaderHW) + sizeof(struct GlomHeader)
+                       + sizeof(struct PacketHeaderSW) + 4 /* BDC */ + frameLen;
+    UWORD totalLength  = (packetLength + 3) & ~3;
+
+    S_LOCK(sdio);
+
+    /* Respect the firmware's SDPCM TX flow-control window.  The device gates on
+     * this in its receiver loop; we send directly, so a packet whose seq is past
+     * s_MaxTXSeq would be silently dropped by the firmware.  Return 0 (not sent)
+     * so the caller can apply backpressure; the window reopens as RX arrives
+     * (ProcessPacket updates s_MaxTXSeq from each received packet).  Keep the
+     * control reserve free (see TXCTL_CREDITS). */
+    if ((UBYTE)(sdio->s_MaxTXSeq - sdio->s_TXSeq) <= TXCTL_CREDITS
+#ifdef WIFI_FC_HOLD
+        || sdio->s_TxFlowCtl
+#endif
+       )
+    {
+        S_UNLOCK(sdio);
+        return 0;
+    }
+
+    /* Glom item header (single, last item). */
+    gh->gh_Length    = LE16(packetLength - sizeof(struct PacketHeaderHW));
+    gh->gh_ReservedB = 0;
+    gh->gh_ReservedW = 0;
+    gh->gh_LastItem  = 1;
+    gh->gh_TailPad   = LE16((-packetLength) & 3);
+
+    /* SDPCM software header. c_DataOffset = HW+Glom+SW = start of BDC/data. */
+    sw->c_Seq         = sdio->s_TXSeq++;
+    sw->c_ChannelFlag = SDPCM_DATA_CHANNEL;
+    sw->c_NextLength  = 0;
+    sw->c_DataOffset  = sizeof(struct Packet) + sizeof(struct GlomHeader); /* 20 */
+    sw->c_FlowControl = 0;
+    sw->c_MaxSeq      = 0;
+    sw->c_Reserved[0] = 0;
+    sw->c_Reserved[1] = 0;
+
+    /* BDC header + the wire frame. */
+    ptr = (UBYTE *)sw + sizeof(struct PacketHeaderSW);
+    *ptr++ = 0x20; *ptr++ = 0; *ptr++ = 0; *ptr++ = 0;
+    CopyMem((APTR)frame, ptr, frameLen);
+
+    /* Outer HW header = whole (aligned) superframe length. */
+    hw->ph_Length = LE16(totalLength);
+    hw->ph_ChkSum = ~hw->ph_Length;
+
+    sdio->SendPKT(base, totalLength, sdio);
+    S_UNLOCK(sdio);
+    return 1;
+}
+
+/* Send up to 'count' PRE-COMPOSED (RAW) Ethernet frames as ONE glom superframe
+ * -> ONE SDIO transaction, exactly like the SANA SendGlomDataPacket path.  The
+ * MNI receiver-task pump uses this instead of many single-packet sends: sending
+ * one frame at a time in a tight loop hammered the SDIO controller and wedged
+ * cmd_int's unbounded inhibit wait under sustained upload.  The caller must have
+ * already ensured count <= free TX credits (s_MaxTXSeq - s_TXSeq) and that the
+ * frames fit s_TXBuffer (64 KB).  Returns 1 (sent) or 0 (no credits/nothing). */
+int SendGlomRawFrames(struct SDIO *sdio, const UBYTE * const *frames,
+                      const UWORD *lens, UBYTE count)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    UBYTE *byteBuffer = sdio->s_TXBuffer;
+    struct PacketHeaderHW *pktBase = sdio->s_TXBuffer;
+    ULONG totalLength = 0;
+    UBYTE i;
+
+    if (count == 0)
+        return 0;
+
+    S_LOCK(sdio);
+
+    /* One SDPCM sequence number is consumed per glom item; keep the control
+     * reserve free (see TXCTL_CREDITS). */
+    if ((UBYTE)(sdio->s_MaxTXSeq - sdio->s_TXSeq) < (UWORD)count + TXCTL_CREDITS)
+    {
+        S_UNLOCK(sdio);
+        return 0;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        struct PacketHeaderHW *hw = (APTR)(byteBuffer + totalLength);
+        struct GlomHeader *gh = (APTR)((UBYTE*)hw + sizeof(struct PacketHeaderHW));
+        struct PacketHeaderSW *hdr = (APTR)((UBYTE*)gh + sizeof(struct GlomHeader));
+        UBYTE *ptr;
+        UWORD packetLength = lens[i] + sizeof(struct Packet)
+                           + sizeof(struct GlomHeader) + 4;
+
+        hw->ph_Length = LE16(packetLength);
+        hw->ph_ChkSum = ~hw->ph_Length;
+
+        gh->gh_Length    = LE16(packetLength - 4);
+        gh->gh_ReservedB = 0;
+        gh->gh_ReservedW = 0;
+        gh->gh_LastItem  = (i == count - 1) ? 1 : 0;
+        gh->gh_TailPad   = LE16((-packetLength) & 3);
+
+        hdr->c_ChannelFlag = SDPCM_DATA_CHANNEL;
+        hdr->c_DataOffset  = sizeof(struct Packet) + sizeof(struct GlomHeader);
+        hdr->c_FlowControl = 0;
+        hdr->c_Seq         = sdio->s_TXSeq++;
+        hdr->c_NextLength  = 0;
+        hdr->c_MaxSeq      = 0;
+        hdr->c_Reserved[0] = 0;
+        hdr->c_Reserved[1] = 0;
+
+        ptr = (UBYTE *)hdr + sizeof(struct PacketHeaderSW);
+        *ptr++ = 0x20; *ptr++ = 0; *ptr++ = 0; *ptr++ = 0;   /* BDC */
+        CopyMem((APTR)frames[i], ptr, lens[i]);              /* RAW: eth frame as-is */
+
+        totalLength += (packetLength + 3) & ~3;
+    }
+
+    pktBase->ph_Length = LE16(totalLength);
+    pktBase->ph_ChkSum = ~pktBase->ph_Length;
+
+    sdio->SendPKT((UBYTE *)pktBase, totalLength, sdio);
+    S_UNLOCK(sdio);
+    return 1;
+}
+#endif
+
 #if 0
 void NetworkScanner(struct SDIO *sdio)
 {
@@ -1761,6 +2942,15 @@ int PacketSetVar(struct SDIO *sdio, char *varName, const void *setBuffer, int se
     totalLen += varSize;
 
     mpkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    if (port == NULL || mpkt == NULL)
+    {
+        /* no free signal left in the calling task, or the pool is exhausted:
+           sending anyway would wait on a NULL port */
+        TRACE(sdio->s_WiFiBase, "fw cmd: no port/packet (port %lx pkt %lx)", (ULONG)port, (ULONG)mpkt);
+        if (mpkt) FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+        if (port) DeleteMsgPort(port);
+        return -27;     /* BCME_NOMEM */
+    }
     pkt = (APTR)&mpkt->pm_PacketHeader[0];
 
     mpkt->pm_Message.mn_ReplyPort = port;
@@ -1806,10 +2996,13 @@ int PacketSetVar(struct SDIO *sdio, char *varName, const void *setBuffer, int se
     WaitPort(port);
     GetMsg(port);
 
-    if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
+    if (mpkt->pm_TimedOut)
+        error_code = (ULONG)FWCMD_TIMEOUT;
+    else if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
     {
         error_code = LE32(c->c_Status);
         D(bug("[WiFi] PacketSetVar ended with error. Code: %s", (ULONG)brcmf_fil_errstr[-error_code]));
+        TRACE(sdio->s_WiFiBase, "fw setvar %s err %ld", (ULONG)varName, error_code);
     }
 
     FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
@@ -1833,6 +3026,8 @@ void PacketSetVarAsync(struct SDIO *sdio, char *varName, const void *setBuffer, 
     totalLen += varSize;
 
     pkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    if (pkt == NULL)
+        return;
 
     struct PacketHeaderHW *hw = (APTR)&pkt[0];
     struct GlomHeader *gl = (APTR)&pkt[4];
@@ -1898,6 +3093,15 @@ int PacketCmdInt(struct SDIO *sdio, ULONG cmd, ULONG cmdValue)
         totalLen += 8;
 
     mpkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    if (port == NULL || mpkt == NULL)
+    {
+        /* no free signal left in the calling task, or the pool is exhausted:
+           sending anyway would wait on a NULL port */
+        TRACE(sdio->s_WiFiBase, "fw cmd: no port/packet (port %lx pkt %lx)", (ULONG)port, (ULONG)mpkt);
+        if (mpkt) FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+        if (port) DeleteMsgPort(port);
+        return -27;     /* BCME_NOMEM */
+    }
     pkt = (APTR)&mpkt->pm_PacketHeader[0];
 
     mpkt->pm_Message.mn_ReplyPort = port;
@@ -1943,10 +3147,100 @@ int PacketCmdInt(struct SDIO *sdio, ULONG cmd, ULONG cmdValue)
     WaitPort(port);
     GetMsg(port);
 
-    if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
+    if (mpkt->pm_TimedOut)
+        error_code = (ULONG)FWCMD_TIMEOUT;
+    else if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
     {
         error_code = LE32(c->c_Status);
         D(bug("[WiFi] PacketCmdInt ended with error. Code: %s", (ULONG)brcmf_fil_errstr[-error_code]));
+        TRACE(sdio->s_WiFiBase, "fw cmdint %ld err %ld", cmd, error_code);
+    }
+
+    FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+    DeleteMsgPort(port);
+
+    return error_code;
+}
+
+/* Like PacketCmdInt but carries an arbitrary-length payload instead of a
+ * single ULONG.  Needed for commands such as BRCMF_C_SET_WSEC_PMK that take a
+ * struct (the wsec PMK).  Synchronous: waits for the firmware's reply. */
+int PacketCmd(struct SDIO *sdio, ULONG cmd, const void *cmdBuffer, int cmdSize)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    struct WiFiBase *WiFiBase = sdio->s_WiFiBase;
+    UBYTE *pkt;
+    struct MsgPort *port = CreateMsgPort();
+    struct PacketMessage *mpkt;
+    ULONG totalLen = sizeof(struct Packet) + sizeof(struct PacketCmd) + sizeof(struct PacketMessage) + cmdSize;
+    ULONG error_code = 0;
+
+    if (sdio->s_GlomEnabled)
+        totalLen += 8;
+
+    mpkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    if (port == NULL || mpkt == NULL)
+    {
+        /* no free signal left in the calling task, or the pool is exhausted:
+           sending anyway would wait on a NULL port */
+        TRACE(sdio->s_WiFiBase, "fw cmd: no port/packet (port %lx pkt %lx)", (ULONG)port, (ULONG)mpkt);
+        if (mpkt) FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+        if (port) DeleteMsgPort(port);
+        return -27;     /* BCME_NOMEM */
+    }
+    pkt = (APTR)&mpkt->pm_PacketHeader[0];
+
+    mpkt->pm_Message.mn_ReplyPort = port;
+    mpkt->pm_Message.mn_Length = totalLen;
+
+    struct PacketHeaderHW *hw = (APTR)&pkt[0];
+    struct GlomHeader *gl = (APTR)&pkt[4];
+    struct PacketHeaderSW *sw = sdio->s_GlomEnabled ? (APTR)&pkt[12] : (APTR)&pkt[4];
+    struct PacketCmd *c = sdio->s_GlomEnabled ? (APTR)&pkt[20] : (APTR)&pkt[12];
+
+    mpkt->pm_PacketData = c;
+
+    UWORD totLen = sizeof(struct Packet) + sizeof(struct PacketCmd) + cmdSize;
+
+    if (sdio->s_GlomEnabled)
+    {
+        totLen += 8;
+        gl->gh_Length = LE16(totLen - sizeof(struct PacketHeaderHW));
+        gl->gh_ReservedB = 0;
+        gl->gh_LastItem = 1;
+        gl->gh_ReservedW = 0;
+        gl->gh_TailPad = LE16((-totLen) & 3);
+    }
+
+    hw->ph_Length = LE16(totLen);
+    hw->ph_ChkSum = ~hw->ph_Length;
+    sw->c_DataOffset = sizeof(struct Packet);
+    if (sdio->s_GlomEnabled) sw->c_DataOffset += sizeof(struct GlomHeader);
+    sw->c_FlowControl = 0;
+    sw->c_Seq = sdio->s_TXSeq++;
+
+    c->c_Command = LE32(cmd);
+    c->c_Length = LE32(cmdSize);
+    c->c_Flags = LE16(BCDC_DCMD_SET);
+    c->c_ID = LE16(++(sdio->s_CmdID));
+    c->c_Status = 0;
+
+    UBYTE *param = (APTR)((UBYTE*)c + sizeof(struct PacketCmd));
+
+    if (cmdBuffer != NULL && cmdSize > 0)
+        CopyMem((APTR)cmdBuffer, param, cmdSize);
+
+    PutMsg(sdio->s_ReceiverPort, &mpkt->pm_Message);
+    WaitPort(port);
+    GetMsg(port);
+
+    if (mpkt->pm_TimedOut)
+        error_code = (ULONG)FWCMD_TIMEOUT;
+    else if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
+    {
+        error_code = LE32(c->c_Status);
+        D(bug("[WiFi] PacketCmd ended with error. Code: %s", (ULONG)brcmf_fil_errstr[-error_code]));
+        TRACE(sdio->s_WiFiBase, "fw cmd %ld err %ld", cmd, error_code);
     }
 
     FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
@@ -1966,6 +3260,8 @@ void PacketCmdIntAsync(struct SDIO *sdio, ULONG cmd, ULONG cmdValue)
         totalLen += 8;
 
     pkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    if (pkt == NULL)
+        return;
     
     struct PacketHeaderHW *hw = (APTR)&pkt[0];
     struct GlomHeader *gl = (APTR)&pkt[4];
@@ -2023,6 +3319,15 @@ int PacketCmdIntGet(struct SDIO *sdio, ULONG cmd, ULONG *cmdValue)
             totalLen += 8;
 
         mpkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+        if (port == NULL || mpkt == NULL)
+        {
+            /* no free signal left in the calling task, or the pool is exhausted:
+               sending anyway would wait on a NULL port */
+            TRACE(sdio->s_WiFiBase, "fw cmd: no port/packet (port %lx pkt %lx)", (ULONG)port, (ULONG)mpkt);
+            if (mpkt) FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+            if (port) DeleteMsgPort(port);
+            return -27;     /* BCME_NOMEM */
+        }
         pkt = (APTR)&mpkt->pm_PacketHeader[0];
 
         mpkt->pm_Message.mn_ReplyPort = port;
@@ -2068,10 +3373,13 @@ int PacketCmdIntGet(struct SDIO *sdio, ULONG cmd, ULONG *cmdValue)
         WaitPort(port);
         GetMsg(port);
 
-        if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
+        if (mpkt->pm_TimedOut)
+            error_code = (ULONG)FWCMD_TIMEOUT;   /* *cmdValue untouched */
+        else if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
         {
             error_code = LE32(c->c_Status);
             D(bug("[WiFi] PacketCmdIntGet ended with error. Code: %s", (ULONG)brcmf_fil_errstr[-error_code]));
+            TRACE(sdio->s_WiFiBase, "fw cmdintget %ld err %ld", cmd, error_code);
         }
         else
         {
@@ -2106,6 +3414,15 @@ int PacketGetVar(struct SDIO *sdio, char *varName, void *getBuffer, int getSize)
         totalLen += getSize;
 
     mpkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    if (port == NULL || mpkt == NULL)
+    {
+        /* no free signal left in the calling task, or the pool is exhausted:
+           sending anyway would wait on a NULL port */
+        TRACE(sdio->s_WiFiBase, "fw cmd: no port/packet (port %lx pkt %lx)", (ULONG)port, (ULONG)mpkt);
+        if (mpkt) FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+        if (port) DeleteMsgPort(port);
+        return -27;     /* BCME_NOMEM */
+    }
     pkt = (APTR)&mpkt->pm_PacketHeader[0];
 
     mpkt->pm_Message.mn_ReplyPort = port;
@@ -2156,10 +3473,13 @@ int PacketGetVar(struct SDIO *sdio, char *varName, void *getBuffer, int getSize)
     WaitPort(port);
     GetMsg(port);
 
-    if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
+    if (mpkt->pm_TimedOut)
+        error_code = (ULONG)FWCMD_TIMEOUT;
+    else if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
     {
         error_code = LE32(c->c_Status);
         D(bug("[WiFi] PacketGetVar ended with error. Code: %s", (ULONG)brcmf_fil_errstr[-error_code]));
+        TRACE(sdio->s_WiFiBase, "fw getvar %s err %ld", (ULONG)varName, error_code);
     }
 
     FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
@@ -2183,6 +3503,7 @@ int PacketUploadCLM(struct SDIO *sdio)
 {
     struct ExecBase *SysBase = sdio->s_SysBase;
     struct WiFiBase *WiFiBase = sdio->s_WiFiBase;
+    int rc = 1;
 
     // Check if there is CLM to be uploaded
     if (sdio->s_Chip->c_CLMBase && sdio->s_Chip->c_CLMSize)
@@ -2223,7 +3544,13 @@ int PacketUploadCLM(struct SDIO *sdio)
                 upload->len = LE32(transferLen);
                 upload->crc = 0;
 
-                PacketSetVar(sdio, "clmload", upload, sizeof(struct UploadHeader) + transferLen);
+                /* 1.9: a dload chunk is not idempotent (DL_BEGIN/DL_END state
+                 * in the firmware): never resend one, stop the upload. */
+                if (PacketSetVar(sdio, "clmload", upload, sizeof(struct UploadHeader) + transferLen) == FWCMD_TIMEOUT)
+                {
+                    rc = FWCMD_TIMEOUT;
+                    break;
+                }
 
                 transferred += transferLen;
                 dataLen -= transferLen;
@@ -2243,7 +3570,7 @@ int PacketUploadCLM(struct SDIO *sdio)
         D(bug("[WiFi] No CLM to upload\n"));
     }
 
-    return 1;
+    return rc;
 }
 
 void StartNetworkScan(struct IOSana2Req *io)
@@ -2266,14 +3593,20 @@ void StartNetworkScan(struct IOSana2Req *io)
         0xff,0xff,0xff,0xff,0xff,0xff,
         2,
         0,
-        0xff,0xff,0xff,0xff,
-        0xff,0xff,0xff,0xff,
-        0xff,0xff,0xff,0xff,
-        0xff,0xff,0xff,0xff,
-        14,0,
+        /* After Tinic Uro's WiFiPi fork (commits 5495b4e, 87c34de): the old
+           channel list (1-14 as d11n chanspecs) reads as invalid 160 MHz
+           chanspecs on the d11ac 43455; channel_num 0, as brcmfmac sends,
+           scans every channel the country allows on both bands.  5 GHz is
+           scanned passively until a country is set, and 230 ms of passive
+           dwell holds two 102.4 ms beacon intervals instead of one. */
+        0xff,0xff,0xff,0xff,                /* nprobes: firmware default */
+        0xff,0xff,0xff,0xff,                /* active_time: firmware default */
+        230,0,0,0,                          /* passive_time: 230 ms */
+        0xff,0xff,0xff,0xff,                /* home_time: firmware default */
+        0,0,                                /* channel_num: all */
         0,0,
-        0x01,0x2b,0x02,0x2b,0x03,0x2b,0x04,0x2b,0x05,0x2e,0x06,0x2e,0x07,0x2e,
-        0x08,0x2b,0x09,0x2b,0x0a,0x2b,0x0b,0x2b,0x0c,0x2b,0x0d,0x2b,0x0e,0x2b,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,
         0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     };
     UBYTE *data = (UBYTE*)params;
@@ -2413,6 +3746,7 @@ void StartPacketReceiver(struct SDIO *sdio)
 
     AddTask(task, entry, NULL);
     Wait(SIGBREAKF_CTRL_C);
+    TRACE(sdio->s_WiFiBase, "receiver task %lx", (ULONG)sdio->s_ReceiverTask);
 
     //StartScannerTask(sdio);
 
@@ -2466,6 +3800,10 @@ void StartPacketReceiver(struct SDIO *sdio)
     EVENT_BIT(ev_mask, BRCMF_E_ASSOC);
     EVENT_BIT(ev_mask, BRCMF_E_DEAUTH);
     EVENT_BIT(ev_mask, BRCMF_E_DISASSOC);
+    EVENT_BIT(ev_mask, BRCMF_E_SET_SSID);       /* join result (AP-found?)   */
+    EVENT_BIT(ev_mask, BRCMF_E_DEAUTH_IND);     /* AP kicked us (wrong PSK)  */
+    EVENT_BIT(ev_mask, BRCMF_E_DISASSOC_IND);   /* AP dropped us             */
+    EVENT_BIT(ev_mask, BRCMF_E_PSK_SUP);        /* WPA 4-way handshake       */
     EVENT_BIT(ev_mask, BRCMF_E_ESCAN_RESULT);
     EVENT_BIT_CLEAR(ev_mask, 124);
 #undef EVENT_BIT

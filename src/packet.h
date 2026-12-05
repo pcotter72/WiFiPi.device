@@ -158,6 +158,7 @@ void StartPacketReceiver(struct SDIO *sdio);
 int PacketSetVar(struct SDIO *sdio, char *varName, const void *setBuffer, int setSize);
 int PacketSetVarInt(struct SDIO *sdio, char *varName, ULONG varValue);
 int PacketCmdInt(struct SDIO *sdio, ULONG cmd, ULONG cmdValue);
+int PacketCmd(struct SDIO *sdio, ULONG cmd, const void *cmdBuffer, int cmdSize);
 int PacketCmdIntGet(struct SDIO *sdio, ULONG cmd, ULONG *cmdValue);
 int PacketCmdGet(struct SDIO *sdio, ULONG cmd, ULONG *cmdValue);
 void PacketSetVarAsync(struct SDIO *sdio, char *varName, const void *setBuffer, int setSize);
@@ -166,8 +167,22 @@ void PacketCmdIntAsync(struct SDIO *sdio, ULONG cmd, ULONG cmdValue);
 int PacketGetVar(struct SDIO *sdio, char *varName, void *getBuffer, int getSize);
 void StartNetworkScan(struct IOSana2Req *io);
 int PacketUploadCLM(struct SDIO *sdio);
+
+/* A synchronous firmware command whose answer never came (1.9): the packet
+ * receiver writes it off after FWCMD_TIMEOUT_MS (brcmfmac DCMD_RESP_TIMEOUT
+ * is 2500 ms) and the sender returns FWCMD_TIMEOUT.  Outside the BCME_*
+ * range (0..-52) on purpose: it never indexes brcmf_fil_errstr[]. */
+#define FWCMD_TIMEOUT       (-1000)
+#define FWCMD_TIMEOUT_MS    2500
 int Connect(struct SDIO *sdio, struct WiFiNetwork *network);
+void wifi_bring_up(struct SDIO *sdio);
+void wifi_load_prefs(struct WiFiBase *WiFiBase);
 int SendDataPacket(struct SDIO *sdio, struct IOSana2Req *io);
+#ifdef WIFI_MNI
+int SendRawDataPacket(struct SDIO *sdio, const UBYTE *frame, ULONG frameLen);
+int SendGlomRawFrames(struct SDIO *sdio, const UBYTE * const *frames,
+                      const UWORD *lens, UBYTE count);
+#endif
 
 #ifndef	PAD
 #define	_PADLINE(line)	pad ## line

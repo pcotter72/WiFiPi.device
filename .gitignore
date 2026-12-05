@@ -1,3 +1,10 @@
 .DS_Store
 build*/
 .vscode/
+obj/
+*.o
+CAOSwifi.device*
+wifipi.device*
+tools/wifilog
+tools/wifipi-scan
+tools/wifipi-stats

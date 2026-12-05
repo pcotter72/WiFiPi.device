@@ -20,7 +20,11 @@
 #include "brcm.h"
 #include "packet.h"
 
+#ifdef WIFI_QUIET
+#define D(x) do { if (0) { x; } } while (0)   /* compiled out, no logging */
+#else
 #define D(x) x
+#endif
 
 struct FirmwareDesc {
     UWORD chipID;
@@ -73,6 +77,7 @@ const struct FirmwareDesc modelCM4Desc[] = {
 const struct ModelDesc FirmwareMatrix[] = 
 {
     { (CONST_STRPTR)"raspberrypi,model-zero-2-w", zero2Desc },
+    { (CONST_STRPTR)"raspberrypi,model-zero-w", model3bDesc },   /* BCM43430, same as 3B */
     { (CONST_STRPTR)"raspberrypi,3-model-b", model3bDesc },
     { (CONST_STRPTR)"raspberrypi,3-model-a-plus", model3aplusDesc },
     { (CONST_STRPTR)"raspberrypi,3-model-b-plus", model3bplusDesc },
@@ -486,7 +491,80 @@ BOOL LoadFirmware(struct Chip *chip)
 
     return FALSE;
 }
-#if 0
+/* TRUE for characters that terminate a key_mgmt token value. */
+static int is_value_delim(UBYTE c)
+{
+    return (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '}');
+}
+
+/* Load ENV:SYS/Wireless.prefs (wpa_supplicant style) into w_NetworkConfigVar
+ * and parse it into w_NetworkConfig (SSID/PSK/key_mgmt/country).  Shared by the
+ * SANA-II device (StartUnit) and the MNI driver (wm_chip_init); the MNI bypasses
+ * the unit task where this used to live.  Needs w_DosBase + w_MemPool (set by
+ * WiFi_Init).  Prototype: packet.h. */
+void wifi_load_prefs(struct WiFiBase *WiFiBase)
+{
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+
+    /* Widest 5 GHz channel (1.10, 02.11.2026): 20 MHz unless ENV:CAOSwifi/Width5G
+     * says 40 or 80.  Measured on a PiStorm CM4 and a Pi 3A+ (5 GHz ch 36-48,
+     * 80 MHz AP): the Amiga's upload fell to 0.4-1.8 MB/s for hours at 80 MHz
+     * and to 0.8 MB/s at 40 MHz on the Pi 3A+, while 20 MHz gave 2.7 MB/s on
+     * both; downloads were not hit.  A separate variable, not a Wireless.prefs
+     * key: ParseConfig stops at a key it does not know, so older drivers and
+     * other readers of that file would break on a new one. */
+    WiFiBase->w_Width5G = 20;
+    WiFiBase->w_Width5GFromEnv = 0;
+
+    if (WiFiBase->w_DosBase)
+    {
+        struct Library *DOSBase = (struct Library *)WiFiBase->w_DosBase;
+        UBYTE buffer[4];
+
+        {
+            UBYTE wbuf[8];
+            LONG wlen = GetVar((CONST_STRPTR)"CAOSwifi/Width5G", wbuf, sizeof(wbuf), GVF_GLOBAL_ONLY);
+
+            /* exactly "20", "40" or "80" (GetVar stops at a line feed and
+             * terminates; trailing blanks/CR from an edited file are fine) */
+            if (wlen >= 2 && wlen < (LONG)sizeof(wbuf) &&
+                (wbuf[2] == 0 || wbuf[2] == ' ' || wbuf[2] == '\t' || wbuf[2] == '\r'))
+            {
+                UBYTE w = 0;
+                if (wbuf[0] == '2' && wbuf[1] == '0') w = 20;
+                else if (wbuf[0] == '4' && wbuf[1] == '0') w = 40;
+                else if (wbuf[0] == '8' && wbuf[1] == '0') w = 80;
+                if (w != 0)
+                {
+                    WiFiBase->w_Width5G = w;
+                    WiFiBase->w_Width5GFromEnv = 1;
+                }
+            }
+        }
+
+        /* GVF_BINARY_VAR: GetVar returns the full length via IoErr() when the
+         * supplied buffer is too small. */
+        if (GetVar((CONST_STRPTR)"SYS/Wireless.prefs", buffer, 4, GVF_BINARY_VAR) > 0)
+        {
+            ULONG requiredLength = IoErr();
+            UBYTE *config = AllocPooled(WiFiBase->w_MemPool, requiredLength + 1);
+            if (config != NULL)
+            {
+                GetVar((CONST_STRPTR)"SYS/Wireless.prefs", config,
+                       requiredLength + 1, GVF_BINARY_VAR);
+                config[requiredLength] = 0;     /* terminate for the parser */
+                WiFiBase->w_NetworkConfigVar = config;
+                WiFiBase->w_NetworkConfigLength = requiredLength;
+                ParseConfig(WiFiBase);
+            }
+        }
+        else
+        {
+            D(bug("[WiFi] No SYS/Wireless.prefs found\n"));
+        }
+    }
+}
+
 void ParseConfig(struct WiFiBase *WiFiBase)
 {
     struct ExecBase *SysBase = WiFiBase->w_SysBase;
@@ -499,6 +577,7 @@ void ParseConfig(struct WiFiBase *WiFiBase)
         S_SSID,
         S_KEY_MGMT,
         S_PSK,
+        S_COUNTRY,
         S_DONE,
         S_ERROR,
     } state = S_WAITING_FOR_START;
@@ -513,16 +592,39 @@ void ParseConfig(struct WiFiBase *WiFiBase)
             config++;
             remaining--;
         }
+        // Skip '#' comment lines (wpa_supplicant.conf style) between tokens
+        else if ((state == S_WAITING_FOR_KEY || state == S_WAITING_FOR_START) &&
+                 *config == '#')
+        {
+            while (remaining > 0 && *config != '\n' && *config != '\r')
+            {
+                config++;
+                remaining--;
+            }
+        }
         else
         {
             switch (state)
             {
                 case S_WAITING_FOR_START:
-                    if (_strncmp("network={", config, 9) == 0)
+                    if (_strncmp((CONST_STRPTR)"network={", config, 9) == 0)
                     {
                         state = S_WAITING_FOR_KEY;
                         config += 9;
                         remaining -= 9;
+                    }
+                    else if (_strncmp((CONST_STRPTR)"country=", config, 8) == 0)
+                    {
+                        config += 8;
+                        remaining -= 8;
+                        state = S_COUNTRY;
+                    }
+                    else
+                    {
+                        /* Unknown top-level token: bail out rather than spin
+                         * forever on the same character. */
+                        bug("[WiFi] Unexpected token at top level\n");
+                        state = S_ERROR;
                     }
                     break;
                 
@@ -531,19 +633,19 @@ void ParseConfig(struct WiFiBase *WiFiBase)
                     {
                         state = S_DONE;
                     }
-                    else if (_strncmp("ssid=\"", config, 6) == 0)
+                    else if (_strncmp((CONST_STRPTR)"ssid=\"", config, 6) == 0)
                     {
                         config += 6;
                         remaining -= 6;
                         state = S_SSID;
                     }
-                    else if (_strncmp("psk=\"", config, 5) == 0)
+                    else if (_strncmp((CONST_STRPTR)"psk=", config, 4) == 0)
                     {
-                        config += 5;
-                        remaining -= 5;
+                        config += 4;
+                        remaining -= 4;
                         state = S_PSK;
                     }
-                    else if (_strncmp("key_mgmt=", config, 9) == 0)
+                    else if (_strncmp((CONST_STRPTR)"key_mgmt=", config, 9) == 0)
                     {
                         config += 9;
                         remaining -= 9;
@@ -576,40 +678,123 @@ void ParseConfig(struct WiFiBase *WiFiBase)
                     break;
                 
                 case S_PSK:
-                    // Get length of PSK. Break with error if \n, \r or \t is found
-                    for (len=0; config[len] != '"'; len++)
+                {
+                    /* psk= is either a quoted ASCII passphrase (psk="...") or an
+                     * unquoted 64-hex-digit pre-shared key (psk=0123..). */
+                    UBYTE quoted = (remaining > 0 && *config == '"');
+                    if (quoted)
                     {
-                        if (config[len] == '\n' || config[len] == '\r' || config[len] == '\t')
+                        config++;
+                        remaining--;
+                    }
+                    for (len = 0; (LONG)len < remaining; len++)
+                    {
+                        UBYTE ch = config[len];
+                        if (quoted)
                         {
-                            bug("[WiFi] Illegal character found in PSK\n");
-                            state = S_ERROR;
-                            break;
+                            if (ch == '"')
+                                break;
+                            if (ch == '\n' || ch == '\r' || ch == '\t')
+                            {
+                                bug("[WiFi] Illegal character found in PSK\n");
+                                state = S_ERROR;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            /* unquoted value ends at whitespace or '}' */
+                            if (ch == '\n' || ch == '\r' || ch == '\t' ||
+                                ch == ' ' || ch == '}')
+                                break;
                         }
                     }
+                    if (state == S_ERROR)
+                        break;
                     WiFiBase->w_NetworkConfig.nc_PSK = AllocVecPooled(WiFiBase->w_MemPool, len + 1);
                     CopyMem(config, WiFiBase->w_NetworkConfig.nc_PSK, len);
                     WiFiBase->w_NetworkConfig.nc_PSK[len] = 0;
                     state = S_WAITING_FOR_KEY;
-                    config += len + 1;
-                    remaining -= len + 1;
+                    config += len + (quoted ? 1 : 0);   /* skip closing quote */
+                    remaining -= len + (quoted ? 1 : 0);
                     break;
+                }
                 
                 case S_KEY_MGMT:
-                    if (_strncmp("NONE", config, 4) == 0 && (config[4] == ' ' || config[4] == '\n' || config[4] == '\t' || config[4] == '\r' || config[4] == '}'))
+                    if (_strncmp((CONST_STRPTR)"NONE", config, 4) == 0 && is_value_delim(config[4]))
                     {
                         WiFiBase->w_NetworkConfig.nc_Open = TRUE;
-                        state = S_WAITING_FOR_KEY;
-                        config += 4;
-                        remaining -= 4;
+                        WiFiBase->w_NetworkConfig.nc_KeyMgmt = NC_KEYMGMT_NONE;
+                    }
+                    else if (_strncmp((CONST_STRPTR)"WPA2-PSK", config, 8) == 0 && is_value_delim(config[8]))
+                    {
+                        WiFiBase->w_NetworkConfig.nc_KeyMgmt = NC_KEYMGMT_WPA_PSK;
+                    }
+                    else if (_strncmp((CONST_STRPTR)"WPA-PSK", config, 7) == 0 && is_value_delim(config[7]))
+                    {
+                        WiFiBase->w_NetworkConfig.nc_KeyMgmt = NC_KEYMGMT_WPA_PSK;
+                    }
+                    else if (_strncmp((CONST_STRPTR)"SAE", config, 3) == 0 && is_value_delim(config[3]))
+                    {
+                        WiFiBase->w_NetworkConfig.nc_KeyMgmt = NC_KEYMGMT_SAE;
                     }
                     else
                     {
                         bug("[WiFi] Error parsing key_mgmt\n");
                         state = S_ERROR;
+                        break;
                     }
+                    /* Consume the rest of the value so space-separated lists
+                     * like "WPA-PSK WPA2-PSK" don't trip S_WAITING_FOR_KEY. */
+                    while (remaining > 0 && *config != '\n' &&
+                           *config != '\r' && *config != '}')
+                    {
+                        config++;
+                        remaining--;
+                    }
+                    state = S_WAITING_FOR_KEY;
+                    break;
+
+                case S_COUNTRY:
+                {
+                    ULONG i = 0;
+                    /* Copy the ISO country code up to the next delimiter. */
+                    while (i < sizeof(WiFiBase->w_NetworkConfig.nc_Country) - 1 &&
+                           remaining > 0 &&
+                           *config != ' ' && *config != '\t' &&
+                           *config != '\n' && *config != '\r')
+                    {
+                        WiFiBase->w_NetworkConfig.nc_Country[i++] = *config;
+                        config++;
+                        remaining--;
+                    }
+                    WiFiBase->w_NetworkConfig.nc_Country[i] = 0;
+                    /* Discard any over-long remainder of the code. */
+                    while (remaining > 0 &&
+                           *config != ' ' && *config != '\t' &&
+                           *config != '\n' && *config != '\r')
+                    {
+                        config++;
+                        remaining--;
+                    }
+                    state = S_WAITING_FOR_START;
+                    break;
+                }
+
+                default:        /* S_DONE / S_ERROR: handled by loop guard */
                     break;
             }
         }
+    }
+
+    /* wpa_supplicant default: a PSK with no explicit key_mgmt means WPA-PSK.
+     * Applied before the summary below so the log shows the effective value. */
+    if (state == S_DONE &&
+        WiFiBase->w_NetworkConfig.nc_PSK &&
+        !WiFiBase->w_NetworkConfig.nc_Open &&
+        WiFiBase->w_NetworkConfig.nc_KeyMgmt == NC_KEYMGMT_NONE)
+    {
+        WiFiBase->w_NetworkConfig.nc_KeyMgmt = NC_KEYMGMT_WPA_PSK;
     }
 
     if (state != S_DONE && state != S_ERROR)
@@ -628,9 +813,11 @@ void ParseConfig(struct WiFiBase *WiFiBase)
             D(bug("[WiFi]   PSK='%s'\n", (ULONG)WiFiBase->w_NetworkConfig.nc_PSK));
         }
         D(bug("[WiFi]   Open network=%s\n", (ULONG)(WiFiBase->w_NetworkConfig.nc_Open ? "YES" : "NO")));
+        D(bug("[WiFi]   key_mgmt=%ld country='%s'\n",
+            (ULONG)WiFiBase->w_NetworkConfig.nc_KeyMgmt,
+            (ULONG)WiFiBase->w_NetworkConfig.nc_Country));
     }
 }
-#endif
 /*
     Some properties, like e.g. #size-cells, are not always available in a key, but in that case the properties
     should be searched for in the parent. The process repeats recursively until either root key is found
@@ -671,12 +858,21 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
     WiFiBase->w_UtilityBase = OpenLibrary((CONST_STRPTR)"utility.library", 0);
     WiFiBase->w_Device.dd_Library.lib_Revision = WIFIPI_REVISION;
     
+    /* Mailbox request buffer.  Align to the ARM cache line (64 bytes on
+     * BCM2710/2711), not the 68040's 32: Emu68 68040.library 2.0 maintains
+     * whole ARM lines and CachePostDMA cleans the two end lines before
+     * invalidating, so a line shared with another pool allocation could write
+     * stale bytes over the firmware's reply.  The largest request is 36 bytes;
+     * with AllocPooled's 8-byte alignment the worst-case slack is 56, so both
+     * lines stay inside this 512-byte block.  NULL leaves w_SDIO unset, which
+     * the callers already treat as init failure. */
     WiFiBase->w_RequestOrig = AllocPooled(WiFiBase->w_MemPool, 512);
-    WiFiBase->w_Request = (APTR)(((ULONG)WiFiBase->w_RequestOrig + 31) & ~31);
+    WiFiBase->w_Request = WiFiBase->w_RequestOrig ?
+        (APTR)(((ULONG)WiFiBase->w_RequestOrig + 63) & ~63) : NULL;
 
     WiFiBase->w_DeviceTreeBase = DeviceTreeBase = OpenResource((CONST_STRPTR)"devicetree.resource");
 
-    if (DeviceTreeBase)
+    if (DeviceTreeBase && WiFiBase->w_Request)
     {
         APTR key;
 
@@ -858,8 +1054,29 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
         D(bug("[WiFi] Clock speed: %ld MHz\n", clk / 1000000));
         WiFiBase->w_SDIOClock = clk;
 
+#ifdef WIFI_TRACE
+        {
+            /* WL_ON power-cycle diagnostics: line state before, the mailbox
+             * acknowledge word (0x80000000 = success) and duration of each
+             * SET call, the low time actually seen by the chip (end of the
+             * "off" call to end of the "on" call, CLO microseconds) and the
+             * line state after. */
+            ULONG wl_before = get_extgpio_state(1, WiFiBase);
+            ULONG t0 = LE32(*(volatile ULONG *)0xf2003004);
+            set_extgpio_state(1, 0, WiFiBase);
+            ULONG ack0 = LE32(((volatile ULONG *)WiFiBase->w_Request)[1]);
+            ULONG t1 = LE32(*(volatile ULONG *)0xf2003004);
+            set_extgpio_state(1, 1, WiFiBase);
+            ULONG ack1 = LE32(((volatile ULONG *)WiFiBase->w_Request)[1]);
+            ULONG t2 = LE32(*(volatile ULONG *)0xf2003004);
+            ULONG wl_after = get_extgpio_state(1, WiFiBase);
+            TRACE(WiFiBase, "wl_on before %ld, off ack %lx %ldus, on ack %lx, low %ldus, after %ld",
+                  wl_before, ack0, t1 - t0, ack1, t2 - t1, wl_after);
+        }
+#else
         set_extgpio_state(1, 0, WiFiBase);
         set_extgpio_state(1, 1, WiFiBase);
+#endif
        
         APTR ant2_key = DT_OpenKey((CONST_STRPTR)"/soc/firmware/gpio/ant2");
         if (ant2_key)
@@ -907,11 +1124,15 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
         else
             D(bug("[WiFi] I'm a task\n"));
 
+        TRACE(WiFiBase, "init: sdio_init start, task %lx", (ULONG)FindTask(NULL));
         struct SDIO * sdio = sdio_init(WiFiBase);
+        TRACE(WiFiBase, "init: sdio_init -> %lx", (ULONG)sdio);
         if (sdio)
         {
             WiFiBase->w_SDIO = sdio;
-            if (chip_init(sdio))
+            int chip_ok = chip_init(sdio);
+            TRACE(WiFiBase, "init: chip_init -> %ld", (ULONG)chip_ok);
+            if (chip_ok)
             {
                 struct WiFiUnit *unit; 
                 StartPacketReceiver(sdio);
@@ -923,13 +1144,19 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
                 _NewList(&unit->wu_MulticastRanges);
                 _NewList(&unit->wu_TypeTrackers);
                 
+#ifndef WIFI_MNI
+                /* The SANA-II command/scan task.  The MNI build keeps the unit
+                 * (ProcessEvent/RX use its state + lists) but drives bring-up
+                 * directly, so it does not start this task. */
                 StartUnitTask(unit);
+#endif
                 WiFiBase->w_Unit = unit;
             }
         }
     }
 
     D(bug("[WiFi] WiFi_Init done\n"));
+    TRACE(WiFiBase, "init: done, unit %lx", (ULONG)WiFiBase->w_Unit);
 
     return WiFiBase;
 }

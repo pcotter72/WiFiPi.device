@@ -29,8 +29,13 @@
 #include "packet.h"
 #include "brcm.h"
 #include "brcm_wifi.h"
+#include "wifipi_connlog.h"
 
+#ifdef WIFI_QUIET
+#define D(x) do { if (0) { x; } } while (0)   /* compiled out, no logging */
+#else
 #define D(x) x
+#endif
 #define UNIT_STACK_SIZE (32768 / sizeof(ULONG))
 #define UNIT_TASK_PRIORITY 10
 
@@ -191,8 +196,22 @@ void UnitTask(struct WiFiUnit *unit, struct Task *parent)
     CloseDevice(&tr->tr_node);
     DeleteIORequest(&tr->tr_node);
     DeleteMsgPort(port);
+    /* Requests still queued would vanish with the port and their senders
+       (Miami mid-quit, a tool) would wait for them forever: fail them. */
+    {
+        struct IOSana2Req *io;
+        while ((io = (struct IOSana2Req *)GetMsg(unit->wu_CmdQueue)))
+        {
+            io->ios2_Req.io_Error = IOERR_ABORTED;
+            io->ios2_WireError = S2WERR_GENERIC_ERROR;
+            ReplyMsg((struct Message *)io);
+        }
+    }
     DeleteMsgPort(unit->wu_CmdQueue);
     DeleteMsgPort(unit->wu_ScanQueue);
+    /* Expunge polls this and may unload the code right after: clear it under
+       Forbid so this task is gone before anyone else runs (packet.c poller) */
+    Forbid();
     unit->wu_Task = NULL;
 }
 
@@ -201,25 +220,9 @@ void StartUnit(struct WiFiUnit *unit)
     struct WiFiBase *WiFiBase = unit->wu_Base;
     struct ExecBase *SysBase = WiFiBase->w_SysBase;
 
-#if 0
-    if (WiFiBase->w_DosBase)
-    {
-        struct Library *DOSBase = (struct Library *)WiFiBase->w_DosBase;
-
-        UBYTE buffer[4];
-
-        /* Get the variable into a too small buffer. Required length will be returned in IoErr() */
-        if (GetVar("SYS/Wireless.prefs", buffer, 4, GVF_BINARY_VAR) > 0)
-        {
-            ULONG requiredLength = IoErr();
-            UBYTE *config = AllocPooled(WiFiBase->w_MemPool, requiredLength + 1);
-            GetVar("SYS/Wireless.prefs", config, requiredLength + 1, GVF_BINARY_VAR);
-            WiFiBase->w_NetworkConfigVar = config;
-            WiFiBase->w_NetworkConfigLength = requiredLength;
-            ParseConfig(WiFiBase);
-        }
-    }
-#endif
+    /* Load + parse ENV:SYS/Wireless.prefs (SSID/PSK/key_mgmt/country) — shared
+     * with the MNI driver (see init.c wifi_load_prefs). */
+    wifi_load_prefs(WiFiBase);
 
     PacketGetVar(WiFiBase->w_SDIO, "cur_etheraddr", unit->wu_OrigEtherAddr, 6);
 
@@ -298,7 +301,7 @@ static const UWORD WiFi_SupportedCommands[] = {
     // S2_TRACKTYPE,
     // S2_UNTRACKTYPE,
     // S2_GETTYPESTATS,
-//    S2_GETSPECIALSTATS, <-- not used yet!
+    S2_GETSPECIALSTATS,
     S2_GETGLOBALSTATS,
     S2_ONEVENT,
     S2_READORPHAN,
@@ -454,6 +457,59 @@ static int Do_S2_GETSIGNALQUALITY(struct IOSana2Req *io)
     }
 }
 
+/* WiFi-specific S2_GETSPECIALSTATS record identifiers (IEEE802 wire family). */
+#define S2SS_WIFI_RSSI    (S2WireType_IEEE802 << 16 | 0)  /* signal, dBm (signed)    */
+#define S2SS_WIFI_NOISE   (S2WireType_IEEE802 << 16 | 1)  /* noise, dBm (signed)     */
+#define S2SS_WIFI_RATE    (S2WireType_IEEE802 << 16 | 2)  /* TX rate, 500 kbps units */
+#define S2SS_WIFI_CHANNEL (S2WireType_IEEE802 << 16 | 3)  /* operating channel num   */
+
+static int Do_S2_GETSPECIALSTATS(struct IOSana2Req *io)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)io->ios2_Req.io_Unit;
+    struct WiFiBase *WiFiBase = unit->wu_Base;
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+    struct Sana2SpecialStatHeader *hdr = io->ios2_StatData;
+    struct Sana2SpecialStatRecord *rec;
+    ULONG max, n = 0;
+    LONG rssi = 0, noise = 0, rate = 0;
+    UWORD chanspec = 0;
+    ULONG chan;
+
+    D(bug("[WiFi.0] S2_GETSPECIALSTATS\n"));
+
+    if (hdr == NULL)
+    {
+        io->ios2_Req.io_Error = S2ERR_BAD_ARGUMENT;
+        return 1;
+    }
+
+    /* The record array immediately follows the header. */
+    rec = (struct Sana2SpecialStatRecord *)(hdr + 1);
+    max = hdr->RecordCountMax;
+
+    /* Live link metrics from the firmware (same calls as S2_GETSIGNALQUALITY). */
+    PacketCmdIntGet(WiFiBase->w_SDIO, BRCMF_C_GET_RSSI,      (APTR)&rssi);
+    PacketCmdIntGet(WiFiBase->w_SDIO, BRCMF_C_GET_PHY_NOISE, (APTR)&noise);
+    PacketCmdIntGet(WiFiBase->w_SDIO, BRCMF_C_GET_RATE,      (APTR)&rate);
+
+    /* Current operating channel from the chanspec iovar (low byte = channel,
+     * BRCMU_CHSPEC_CH_MASK).  The host derives the frequency from this. */
+    PacketGetVar(WiFiBase->w_SDIO, "chanspec", &chanspec, sizeof(chanspec));
+    chan = (ULONG)(LE16(chanspec) & 0x00ff);
+
+    if (n < max) { rec[n].Type = S2SS_WIFI_RSSI;    rec[n].Count = (ULONG)rssi;  rec[n].String = (const TEXT *)"RSSI (dBm)";        n++; }
+    if (n < max) { rec[n].Type = S2SS_WIFI_NOISE;   rec[n].Count = (ULONG)noise; rec[n].String = (const TEXT *)"Noise (dBm)";       n++; }
+    if (n < max) { rec[n].Type = S2SS_WIFI_RATE;    rec[n].Count = (ULONG)rate;  rec[n].String = (const TEXT *)"TX rate (500kbps)"; n++; }
+    if (n < max) { rec[n].Type = S2SS_WIFI_CHANNEL; rec[n].Count = chan;         rec[n].String = (const TEXT *)"Channel";           n++; }
+
+    hdr->RecordCountSupplied = n;
+    io->ios2_Req.io_Error = 0;
+
+    D(bug("[WiFi.0]   RSSI=%ld Noise=%ld Rate=%ld Chan=%ld (supplied %ld/%ld)\n",
+        rssi, noise, rate, chan, n, max));
+    return 1;
+}
+
 static int Do_S2_SETKEY(struct IOSana2Req *io)
 {
     struct WiFiUnit *unit = (struct WiFiUnit *)io->ios2_Req.io_Unit;
@@ -469,31 +525,16 @@ static int Do_S2_SETKEY(struct IOSana2Req *io)
     D(bug("[WiFi.0]   KeyLength: %ld\n", io->ios2_DataLength));
 
     D(bug("[WiFi.0]   Key: %08lx", (ULONG)io->ios2_Data));
-    if (io->ios2_Data && io->ios2_DataLength)
-    {
-        for (ULONG i=0; i < io->ios2_DataLength; i++) {
-            if (i == 0)
-                bug(" (%02lx, ", ((UBYTE*)io->ios2_Data)[i]);
-            else if (i == io->ios2_DataLength - 1)
-                bug("%02lx)\n", ((UBYTE*)io->ios2_Data)[i]);
-            else
-                bug("%02lx, ", ((UBYTE*)io->ios2_Data)[i]);
-        }
-    }
-    else { D(bug("\n")); }
+    /* Key bytes are deliberately never printed (they used to go out through a
+     * bare bug(), i.e. to the debug console even in quiet release builds). */
+    D(bug("\n"));
     D(bug("[WiFi.0]   RX cnt: %08lx", (ULONG)io->ios2_StatData));
     if (io->ios2_StatData)
     {
-        for (ULONG i=0; i < 8; i++) {
-            if (i == 0)
-                bug(" (%02lx, ", ((UBYTE*)io->ios2_StatData)[i]);
-            else if (i == 7 - 1)
-                bug("%02lx)\n", ((UBYTE*)io->ios2_StatData)[i]);
-            else
-                bug("%02lx, ", ((UBYTE*)io->ios2_StatData)[i]);
-        }
+        for (ULONG i=0; i < 8; i++)
+            D(bug(" %02lx", ((UBYTE*)io->ios2_StatData)[i]));
     }
-    else { D(bug("\n")); }
+    D(bug("\n"));
 
     if (unit->wu_Keys[idx].k_Key)
         FreeVecPooled(WiFiBase->w_MemPool, unit->wu_Keys[idx].k_Key);
@@ -1346,6 +1387,75 @@ static int Do_S2_DELMULTICASTADDRESSES(struct IOSana2Req *io)
     return 1;
 }
 
+/* Bring the radio up enough to scan (CLM + regulatory + interface up) WITHOUT
+ * connecting, so S2_GETNETWORKS works before the interface is brought online by
+ * Miami -- e.g. a config tool that just opened the device.  No-op once IFF_UP is
+ * set, so it never interferes when Miami already has the interface online.
+ * Runs in the unit-task context (synchronous commands are safe here). */
+static void ensure_radio_up(struct WiFiUnit *unit)
+{
+    struct WiFiBase *WiFiBase = unit->wu_Base;
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+    struct SDIO *sdio = WiFiBase->w_SDIO;
+
+    if (unit->wu_Flags & IFF_UP)
+        return;
+
+    D(bug("[WiFi.0] ensure_radio_up: bringing radio up for scan\n"));
+
+    PacketUploadCLM(sdio);
+
+    if (WiFiBase->w_NetworkConfig.nc_Country[0] != 0)
+    {
+        struct brcmf_fil_country_le cc;
+        _bzero(&cc, sizeof(cc));
+        CopyMem(WiFiBase->w_NetworkConfig.nc_Country, cc.cc_abbrev,
+                sizeof(WiFiBase->w_NetworkConfig.nc_Country) - 1);
+        CopyMem(WiFiBase->w_NetworkConfig.nc_Country, cc.cc_ccode,
+                sizeof(WiFiBase->w_NetworkConfig.nc_Country) - 1);
+        cc.cc_rev = LE32(-1);
+        PacketSetVar(sdio, "country", &cc, sizeof(cc));
+    }
+
+    /* The firmware masks escan result events by default; without enabling
+     * BRCMF_E_ESCAN_RESULT in event_msgs the scan runs but never reports any
+     * networks to the host.  CONFIGINTERFACE sets this; for the cold-scan path
+     * we must set it here too (mirror the same mask). */
+    {
+        UBYTE ev_mask[(BRCMF_E_LAST + 7) / 8];
+        int i;
+        for (i = 0; i < (BRCMF_E_LAST + 7) / 8; i++) ev_mask[i] = 0;
+#define EVENT_BIT(mask, i) (mask)[(i) / 8] |= 1 << ((i) % 8)
+#define EVENT_BIT_CLEAR(mask, i) (mask)[(i) / 8] &= ~(1 << ((i) % 8))
+        EVENT_BIT(ev_mask, BRCMF_E_IF);
+        EVENT_BIT(ev_mask, BRCMF_E_LINK);
+        EVENT_BIT(ev_mask, BRCMF_E_AUTH);
+        EVENT_BIT(ev_mask, BRCMF_E_ASSOC);
+        EVENT_BIT(ev_mask, BRCMF_E_DEAUTH);
+        EVENT_BIT(ev_mask, BRCMF_E_DISASSOC);
+        EVENT_BIT(ev_mask, BRCMF_E_REASSOC);
+        EVENT_BIT(ev_mask, BRCMF_E_SET_SSID);       /* join result (AP-found?)  */
+        EVENT_BIT(ev_mask, BRCMF_E_DEAUTH_IND);     /* AP kicked us (wrong PSK) */
+        EVENT_BIT(ev_mask, BRCMF_E_DISASSOC_IND);   /* AP dropped us            */
+        EVENT_BIT(ev_mask, BRCMF_E_PSK_SUP);        /* WPA 4-way handshake      */
+        EVENT_BIT(ev_mask, BRCMF_E_ESCAN_RESULT);
+        EVENT_BIT_CLEAR(ev_mask, 124);
+#undef EVENT_BIT
+#undef EVENT_BIT_CLEAR
+        PacketSetVar(sdio, "event_msgs", ev_mask, (BRCMF_E_LAST + 7) / 8);
+    }
+
+    PacketCmdInt(sdio, BRCMF_C_SET_SCAN_CHANNEL_TIME, 40);
+    PacketCmdInt(sdio, BRCMF_C_SET_SCAN_UNASSOC_TIME, 40);
+    PacketCmdInt(sdio, BRCMF_C_SET_SCAN_PASSIVE_TIME, 120);
+
+    PacketCmdInt(sdio, BRCMF_C_SET_INFRA, 1);
+    PacketCmdInt(sdio, BRCMF_C_SET_AP, 0);
+    PacketCmdInt(sdio, BRCMF_C_UP, 1);
+
+    unit->wu_Flags |= IFF_UP;
+}
+
 static int Do_S2_GETNETWORKS(struct IOSana2Req *io)
 {
     struct WiFiUnit *unit = (struct WiFiUnit *)io->ios2_Req.io_Unit;
@@ -1354,8 +1464,11 @@ static int Do_S2_GETNETWORKS(struct IOSana2Req *io)
 
     /* GetNetworks is never quick */
     io->ios2_Req.io_Flags &= ~IOF_QUICK;
-    
+
     D(bug("[WiFi.0] S2_GETNETWORKS\n"));
+
+    /* Make the radio scan-ready even if the interface isn't online yet. */
+    ensure_radio_up(unit);
 
     /* Put it into scan queue */
     PutMsg(unit->wu_ScanQueue, (struct Message *)io);
@@ -1390,6 +1503,9 @@ int Do_S2_DEVICEQUERY(struct IOSana2Req *io)
     return 1;
 }
 
+/* psk_hex_to_pmk() and Connect() moved to wifi_connect.c so the MNI driver can
+ * share the association path.  Prototype: packet.h. */
+
 static int Do_S2_ONLINE(struct IOSana2Req *io)
 {
     struct WiFiUnit *unit = (struct WiFiUnit *)io->ios2_Req.io_Unit;
@@ -1415,6 +1531,11 @@ static int Do_S2_ONLINE(struct IOSana2Req *io)
 
         ReportEvents(unit, S2EVENT_ONLINE);
     }
+
+    /* Back online: re-arm the auto-rejoin if a join was configured (an
+     * S2_OFFLINE/S2_ONLINE cycle does not rerun wifi_bring_up/Connect). */
+    if (WiFiBase->w_RejoinValid)
+        WiFiBase->w_RejoinIntent = 1;
 
     return 1;
 }
@@ -1444,115 +1565,9 @@ static int Do_S2_CONFIGINTERFACE(struct IOSana2Req *io)
                     unit->wu_EtherAddr[0], unit->wu_EtherAddr[1], unit->wu_EtherAddr[2],
                     unit->wu_EtherAddr[3], unit->wu_EtherAddr[4], unit->wu_EtherAddr[5]));
 
-        ULONG d11Type = 0;
-        static const char * const types[]= { "UNKNOWN", "N", "AC" };
-        if (0 == PacketCmdIntGet(sdio, BRCMF_C_GET_VERSION, &d11Type))
-        {
-            D(bug("[WiFi] D11 Version: %s\n", (ULONG)types[d11Type]));
-            sdio->s_Chip->c_D11Type = d11Type;
-        }
-
-        PacketUploadCLM(sdio);
-
-        PacketSetVarInt(sdio, "assoc_listen", 10);
-
-        struct JoinPrefParams jpp[2];
-        jpp[0].jp_Type = JOIN_PREF_RSSI_DELTA;
-        jpp[0].jp_Len = 2;
-        jpp[0].jp_RSSIGain = 8;
-        jpp[0].jp_Band = 1; // 1 - 5GHz, 2 - 2.4GHz, 3 - all, 0 - Auto select
-
-        jpp[1].jp_Type = JOIN_PREF_RSSI;
-        jpp[1].jp_Len = 0;
-        jpp[1].jp_RSSIGain = 0;
-        jpp[1].jp_Band = 0;
-
-        PacketSetVar(sdio, "join_pref", jpp, sizeof(jpp));
-
-        if (sdio->s_Chip->c_ChipID == BRCM_CC_43430_CHIP_ID || sdio->s_Chip->c_ChipID == BRCM_CC_4345_CHIP_ID)
-        {
-            PacketCmdInt(sdio, 0x56, 0);
-        }
-        else
-        {
-            PacketCmdInt(sdio, 0x56, 2);
-        }
-
-        PacketSetVarInt(sdio, "bus:txglom", 1);
-        PacketSetVarInt(sdio, "bus:txglomalign", 4);
-        if (PacketSetVarInt(sdio, "bus:rxglom", 1) == 0)
-        sdio->s_GlomEnabled = TRUE;
-        PacketSetVarInt(sdio, "bcn_timeout", 10);
-        PacketSetVarInt(sdio, "assoc_retry_max", 3);
-
-        /* Pepare event mask. Allow only events which are really needed */
-        UBYTE ev_mask[(BRCMF_E_LAST + 7) / 8];
-        for (int i=0; i < (BRCMF_E_LAST + 7) / 8; i++) ev_mask[i] = 0;
-
-#define EVENT_BIT(mask, i) (mask)[(i) / 8] |= 1 << ((i) % 8)
-#define EVENT_BIT_CLEAR(mask, i) (mask)[(i) / 8] &= ~(1 << ((i) % 8))
-        EVENT_BIT(ev_mask, BRCMF_E_IF);
-        EVENT_BIT(ev_mask, BRCMF_E_LINK);
-        EVENT_BIT(ev_mask, BRCMF_E_AUTH);
-        EVENT_BIT(ev_mask, BRCMF_E_ASSOC);
-        EVENT_BIT(ev_mask, BRCMF_E_DEAUTH);
-        EVENT_BIT(ev_mask, BRCMF_E_DISASSOC);
-        EVENT_BIT(ev_mask, BRCMF_E_REASSOC);
-        EVENT_BIT(ev_mask, BRCMF_E_ESCAN_RESULT);
-        EVENT_BIT_CLEAR(ev_mask, 124);
-#undef EVENT_BIT
-
-        PacketSetVar(sdio, "event_msgs", ev_mask, (BRCMF_E_LAST + 7) / 8);
-
-        PacketCmdInt(sdio, BRCMF_C_SET_SCAN_CHANNEL_TIME, 40);
-        PacketCmdInt(sdio, BRCMF_C_SET_SCAN_UNASSOC_TIME, 40);
-        PacketCmdInt(sdio, BRCMF_C_SET_SCAN_PASSIVE_TIME, 120);
-
-        PacketCmdInt(sdio, BRCMF_C_UP, 0);
-
-        char ver[128];
-        for (int i=0; i < 128; i++) ver[i] = 0;
-        PacketGetVar(sdio, "ver", ver, 128);
-
-        // Remove \r and \n from version string. Replace first found with 0
-        for (int i=0; i < 128; i++) { if (ver[i] == 13 || ver[i] == 10) { ver[i] = 0; break; } }
-        D(bug("[WiFi.0] Firmware version: %s\n", (ULONG)ver));
-
-        PacketSetVarInt(sdio, "roam_off", 1);
-
-        /* Enable TX beamforming */
-        //PacketSetVarInt(sdio, "txbf", 1);
-
-#if 0
-        /* Disable all offloading (ARP, NDP, TCP/UDP cksum). */
-        PacketSetVarInt(sdio, "arp_ol", 0);
-        PacketSetVarInt(sdio, "arpoe", 0);
-        PacketSetVarInt(sdio, "ndoe", 0);
-        PacketSetVarInt(sdio, "toe", 0);
-#endif
-
-        PacketSetVarInt(sdio, "sup_wpa", 0);
-
-        PacketCmdInt(sdio, BRCMF_C_SET_INFRA, 1);
-        PacketCmdInt(sdio, BRCMF_C_SET_AP, 0);
-        PacketCmdInt(sdio, BRCMF_C_SET_PROMISC, 0);
-        PacketCmdInt(sdio, BRCMF_C_UP, 1);
-
-        // If Network Config is already set up, attempt to connect.
-        // For now, only open networks are supported
-        if (WiFiBase->w_NetworkConfig.nc_Open && WiFiBase->w_NetworkConfig.nc_SSID)
-        {
-            struct WiFiNetwork *network = AllocVecPooledClear(WiFiBase->w_MemPool, sizeof(struct WiFiNetwork));
-            network->wn_SSIDLength = _strlen(WiFiBase->w_NetworkConfig.nc_SSID);
-            CopyMem(WiFiBase->w_NetworkConfig.nc_SSID, network->wn_SSID, network->wn_SSIDLength);
-            for (int i=0; i < 6; i++) network->wn_BSID[i] = 0xff;
-            
-            //Connect(sdio, network);
-
-            FreeVecPooled(WiFiBase->w_MemPool, network);
-        }
-
-        D(bug("[WiFi.0] Interface is up\n"));
+        /* Full firmware bring-up (CLM, country, event mask, glom, supplicant)
+         * + join.  Shared with the MNI driver — see wifi_connect.c. */
+        wifi_bring_up(sdio);
 
         /* Get current address */
         CopyMem(unit->wu_EtherAddr, io->ios2_SrcAddr, 6);
@@ -1576,6 +1591,12 @@ static int Do_S2_OFFLINE(struct IOSana2Req *io)
     struct IOSana2Req *req;
 
     D(bug("[WiFi.0] S2_OFFLINE\n"));
+
+    /* Deliberate offline: disarm the auto-rejoin. */
+    WiFiBase->w_RejoinIntent = 0;
+    WiFiBase->w_RejoinPending = 0;
+    WiFiBase->w_RejoinInFlight = 0;
+    WiFiBase->w_RejoinMisses = 0;
 
     /* Flush network scan requests */
     Disable();
@@ -1613,6 +1634,58 @@ static int Do_S2_OFFLINE(struct IOSana2Req *io)
         ReportEvents(unit, S2EVENT_OFFLINE);
     }
 
+    return 1;
+}
+
+/* Private command: copy new connection-log lines into the caller's buffer,
+ * incrementally by sequence cursor.  See include/wifipi_connlog.h. */
+static int Do_WIFIPI_GETCONNLOG(struct IOSana2Req *io)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)io->ios2_Req.io_Unit;
+    struct WiFiBase *WiFiBase = unit->wu_Base;
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+    struct ConnLog *cl = &WiFiBase->w_ConnLog;
+    struct ConnLogReq *req = (struct ConnLogReq *)io->ios2_Data;
+    ULONG avail = io->ios2_DataLength;
+    char *out, *outend;
+    ULONG cursor, first, seq;
+
+    if (req == NULL || avail < sizeof(struct ConnLogReq))
+    {
+        io->ios2_Req.io_Error = S2ERR_BAD_ARGUMENT;
+        io->ios2_WireError = S2WERR_NULL_POINTER;
+        return 1;
+    }
+
+    out    = req->clr_Text;
+    outend = (char *)req + avail;       /* one past the caller's buffer */
+    cursor = req->clr_Cursor;
+    req->clr_Lost = 0;
+
+    Forbid();
+    /* Oldest sequence still in the ring is cl_NextSeq - CONNLOG_LINES. */
+    first = (cl->cl_NextSeq > CONNLOG_LINES) ? cl->cl_NextSeq - CONNLOG_LINES : 0;
+    if (cursor < first)
+    {
+        req->clr_Lost = first - cursor;
+        cursor = first;
+    }
+    for (seq = cursor; seq < cl->cl_NextSeq; seq++)
+    {
+        char *line = cl->cl_Lines[seq % CONNLOG_LINES];
+        ULONG llen = 0;
+        while (line[llen]) llen++;
+        if (out + llen + 1 > outend)    /* whole line won't fit -> next call */
+            break;
+        CopyMem(line, out, llen);
+        out += llen;
+        *out++ = '\n';
+    }
+    req->clr_Cursor = seq;
+    Permit();
+
+    req->clr_TextLen = (ULONG)(out - req->clr_Text);
+    io->ios2_Req.io_Error = 0;
     return 1;
 }
 
@@ -1663,8 +1736,16 @@ void HandleRequest(struct IOSana2Req *io)
                 complete = 1;
                 break;
 
+            case S2_GETSPECIALSTATS:
+                complete = Do_S2_GETSPECIALSTATS(io);
+                break;
+
             case S2_GETNETWORKS:
                 complete = Do_S2_GETNETWORKS(io);
+                break;
+
+            case WIFIPI_GETCONNLOG:
+                complete = Do_WIFIPI_GETCONNLOG(io);
                 break;
 
             case S2_ADDMULTICASTADDRESS: /* Fallthrough */
@@ -1744,6 +1825,22 @@ void HandleRequest(struct IOSana2Req *io)
                 break;
         }
     }
+
+#ifdef WIFI_TRACE
+    /* Control-plane commands only: skip the data path and the log poll. */
+    switch (io->ios2_Req.io_Command)
+    {
+        case CMD_READ: case CMD_WRITE: case S2_BROADCAST: case S2_MULTICAST:
+        case S2_READORPHAN: case WIFIPI_GETCONNLOG:
+        case S2_GETSIGNALQUALITY: case S2_GETSPECIALSTATS: case S2_GETGLOBALSTATS:
+            break;
+        default:
+            TRACE(WiFiBase, "cmd %lx err %ld wire %ld done %ld flags %lx",
+                  (ULONG)io->ios2_Req.io_Command, (LONG)io->ios2_Req.io_Error,
+                  io->ios2_WireError, complete, unit->wu_Flags);
+            break;
+    }
+#endif
 
     // If command is complete and not quick, reply it now
     if (complete && !(io->ios2_Req.io_Flags & IOF_QUICK))

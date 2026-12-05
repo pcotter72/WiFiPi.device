@@ -67,4 +67,25 @@ struct bwfm_wsec_key {
 
 #define WSEC_PRIMARY_KEY    0x0002
 
+/* PMK / passphrase delivered to BRCMF_C_SET_WSEC_PMK (cmd 268).  With the
+ * PASSPHRASE flag the firmware derives the PMK itself (PBKDF2) and runs the
+ * internal supplicant -- no host EAPOL needed. */
+#define BWFM_WSEC_MAX_PSK_LEN   32
+#define BWFM_WSEC_PASSPHRASE    (1 << 0)
+struct bwfm_wsec_pmk {
+    uint16_t key_len;
+    uint16_t flags;
+    uint8_t  key[2 * BWFM_WSEC_MAX_PSK_LEN + 1];
+};
+
+/* Argument for the "country" iovar.  cc_abbrev / cc_ccode hold the ISO code
+ * ("DE", "GB", "US", "00"=world); cc_rev = -1 lets the firmware choose the
+ * default regulatory revision.  Must be set after the CLM blob is uploaded. */
+#define BRCMF_COUNTRY_BUF_SZ    4
+struct brcmf_fil_country_le {
+    char    cc_abbrev[BRCMF_COUNTRY_BUF_SZ];
+    int32_t cc_rev;
+    char    cc_ccode[BRCMF_COUNTRY_BUF_SZ];
+};
+
 #endif /* _BRCM_WIFI_H */

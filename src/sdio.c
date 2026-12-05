@@ -14,11 +14,30 @@
 #include "brcm_sdio.h"
 #include "brcm_chipcommon.h"
 
+#ifdef WIFI_QUIET
+#define D(x) do { if (0) { x; } } while (0)   /* compiled out, no logging */
+#else
 #define D(x) x
+#endif
+
+/*
+ * Wait for a controller condition, `tout' microseconds at most.  It used to
+ * look every 10 us (delay_us(10) between checks), so a CMD52 the bus finishes
+ * in 3 us was seen 10 us later, and a 1500-byte frame paid that at the
+ * command and again per 512-byte block.  Tinic Uro profiled it on an A1200 +
+ * PiStorm32 Lite receiving at 31 Mbit/s (his WiFiPi fork, commit 9e32d7d,
+ * 2026-09-18): 23.5% of all samples were in delay_us.  The condition is now
+ * read every time round (one register read) and the clock (BCM system timer
+ * CLO, 1 MHz) only decides the timeout.
+ */
+static inline ULONG sdio_now(void)
+{
+    return LE32(*(volatile ULONG *)0xf2003004);
+}
 
 #define TIMEOUT_WAIT(check_func, tout) \
-    do { ULONG cnt = (tout) / 10; if (cnt == 0) cnt = 1; while(cnt != 0) { if (check_func) break; \
-    cnt = cnt - 1; delay_us(10, sdio->s_WiFiBase); }  } while(0)
+    do { ULONG _t0 = sdio_now(); \
+         while (!(check_func)) { if ((ULONG)(sdio_now() - _t0) > (ULONG)(tout)) break; } } while(0)
 
 void delay_us(ULONG us, struct WiFiBase *WiFiBase)
 {
@@ -128,9 +147,8 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
 
     sdio->s_LastCMDSuccess = 0;
 
-    // Check Command Inhibit
-    while(rd32(sdio->s_SDIO, EMMC_STATUS) & 0x1)
-        delay_us(10, sdio->s_WiFiBase);
+    // Check Command Inhibit (bounded by the command's timeout)
+    TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_STATUS) & 0x1) == 0, timeout);
 
     // Is the command with busy?
     if((cmd & SD_CMD_RSPNS_TYPE_MASK) == SD_CMD_RSPNS_TYPE_48B)
@@ -142,9 +160,8 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
         {
             // Not an abort command
 
-            // Wait for the data line to be free
-            while(rd32(sdio->s_SDIO, EMMC_STATUS) & 0x2)
-                delay_us(10, sdio->s_WiFiBase);
+            // Wait for the data line to be free (bounded by the command's timeout)
+            TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_STATUS) & 0x2) == 0, timeout);
         }
     }
 
@@ -328,26 +345,6 @@ static int reset_dat(struct SDIO *sdio)
     return 0;
 }
 
-static void handle_card_interrupt(struct SDIO *sdio)
-{
-    // Handle a card interrupt
-
-    // Get the card status
-    if(sdio->s_CardRCA)
-    {
-        cmd_int(SEND_STATUS, sdio->s_CardRCA << 16, 500000, sdio);
-        if(FAIL(sdio))
-        {
-        }
-        else
-        {
-        }
-    }
-    else
-    {
-    }
-}
-
 static void handle_interrupts(struct SDIO *sdio)
 {
     struct ExecBase *SysBase = sdio->s_SysBase;
@@ -405,11 +402,16 @@ static void handle_interrupts(struct SDIO *sdio)
         //SDCardBase->sd_CardRemoval = 1;
     }
 
-    if(irpts & SD_CARD_INTERRUPT)
-    {
-        handle_card_interrupt(sdio);
-        reset_mask |= SD_CARD_INTERRUPT;
-    }
+    /*
+     * SD_CARD_INTERRUPT is the level of the card's interrupt line (DAT1), not
+     * an event: since 1.6 exposes it (sdio_card_int_expose) it reads set for
+     * as long as the chip has something for the host, and writing it does not
+     * clear it.  It is the receiver's business (sdio_service_card).  This
+     * used to send SEND_STATUS (CMD13) here, which an SDIO-only card does not
+     * answer, ahead of EVERY command while the line was up -- the 1.6 test
+     * build stalled the machine at Online on a CM4 (2026-10-15).  Removed as
+     * in Tinic Uro's fork (commit aceb131).
+     */
 
     if(irpts & 0x8000)
     {
@@ -821,7 +823,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     /* Allocate memory for SDIO structure */
     sdio = AllocPooledClear(WiFiBase->w_MemPool, sizeof(struct SDIO));
     if (sdio == NULL)
-        return NULL;
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
 
     InitSemaphore(&sdio->s_Lock);
 
@@ -866,7 +868,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     {
         D(bug("[WiFi]   controller did not reset properly\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
     }
 
     D(bug("[WiFi]   control0: %08lx, control1: %08lx, control2: %08lx\n", 
@@ -880,7 +882,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     {
         D(bug("[WiFi]   no SDIO connected?\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
     }
 
     D(bug("[WiFi]   status: %08lx\n", status_reg));
@@ -903,7 +905,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     {
         D(bug("[WiFI]   controller's clock did not stabilise within 1 second\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
     }
 
     D(bug("[WiFi]   control0: %08lx, control1: %08lx\n",
@@ -941,7 +943,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     {
         D(bug("[WiFi] SDIO: no CMD0 response\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
     }
 
     // Send CMD8 to the card
@@ -955,7 +957,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
         if(reset_cmd(sdio) == -1)
         {
             FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-            return NULL;
+            { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
         }
 
         wr32(WiFiBase->w_SDIOBase, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
@@ -964,7 +966,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     {
         D(bug("[WiFi] failure sending CMD8 (%08lx)\n", sdio->s_LastInterrupt));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
     }
     else
     {
@@ -973,13 +975,34 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
             D(bug("[WiFi] unusable card\n"));
             D(bug("[WiFi] CMD8 response %08lx\n", sdio->s_Res0));
             FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-            return NULL;
+            { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
         }
     }
 
     // Here we are supposed to check the response to CMD5 (HCSS 3.6)
     // It only returns if the card is a SDIO card
-    cmd(IO_SET_OP_COND, 0, 10000, sdio);
+    /* A chip whose WL_ON was just raised may not answer CMD5 yet (seen on a
+     * reload, A500/Pi3 2026-10-12: no response 55 ms after power-on -> the
+     * "Not a SDIO card" abort below).  Retry on a card-side command timeout
+     * with the bound Linux uses for CMD5 (mmc_send_io_op_cond: 100 tries,
+     * 10 ms apart; each unanswered try also spends the 10 ms command
+     * timeout, so up to ~2 s) before concluding there is no SDIO card. */
+    ULONG cmd5_t0 = LE32(*(volatile ULONG*)0xf2003004);
+    ULONG cmd5_tries = 0;
+    for (;;)
+    {
+        cmd(IO_SET_OP_COND, 0, 10000, sdio);
+        cmd5_tries++;
+        if (!CMD_TIMEOUT(sdio) || cmd5_tries >= 100)
+            break;
+        if (reset_cmd(sdio) == -1)
+            break;
+        wr32(sdio->s_SDIO, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
+        delay_us(10000, WiFiBase);
+    }
+    TRACE(WiFiBase, "CMD5: res0 %lx after %ld tries %ldms", sdio->s_Res0, cmd5_tries,
+          (LE32(*(volatile ULONG*)0xf2003004) - cmd5_t0) / 1000);
+    (void)cmd5_t0;
     if(!TIMEOUT(sdio))
     {
         if(CMD_TIMEOUT(sdio))
@@ -987,13 +1010,13 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
             if(reset_cmd(sdio) == -1)
             {
                 FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-                return NULL;
+                { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
             }
             wr32(sdio->s_SDIO, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
             D(bug("[WiFi] Not a SDIO card - aborting\n"));
 
             FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-            return NULL;
+            { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
         }
         else
         {
@@ -1001,20 +1024,37 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
         }
     }
 
+    /* SDIO init: the host repeats CMD5 with its voltage window until the card
+     * sets C (R4 bit 31, "I/O ready").  This used to be sent once and never
+     * checked: fine when the chip had been powered since boot, not after a
+     * real power-cycle (reload), where it is still starting up.  Same bound
+     * as Linux mmc_send_io_op_cond: 100 tries, 10 ms apart (up to ~2 s when
+     * every try also runs into the 10 ms command timeout). */
     D(bug("[WiFi] Set host voltage to 3.3V\n"));
-    cmd(IO_SET_OP_COND, 0x00200000, 10000, sdio);
-    if(!TIMEOUT(sdio))
+    ULONG vcmd5_t0 = LE32(*(volatile ULONG*)0xf2003004);
+    ULONG vcmd5_tries = 0;
+    for (;;)
     {
-        if(CMD_TIMEOUT(sdio))
+        cmd(IO_SET_OP_COND, 0x00200000, 10000, sdio);
+        vcmd5_tries++;
+        if(!TIMEOUT(sdio) && CMD_TIMEOUT(sdio))
         {
             if(reset_cmd(sdio) == -1)
             {
                 FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-                return NULL;
+                { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
             }
             wr32(sdio->s_SDIO, EMMC_INTERRUPT, SD_ERR_MASK_CMD_TIMEOUT);
         }
+        else if (SUCCESS(sdio) && (sdio->s_Res0 & 0x80000000))
+            break;
+        if (vcmd5_tries >= 100)
+            break;
+        delay_us(10000, WiFiBase);
     }
+    TRACE(WiFiBase, "CMD5 3.3V: res0 %lx after %ld tries %ldms", sdio->s_Res0, vcmd5_tries,
+          (LE32(*(volatile ULONG*)0xf2003004) - vcmd5_t0) / 1000);
+    (void)vcmd5_t0;
     D(bug("[WiFi] CMD5 response %08lx\n", sdio->s_Res0));
 
     /* The card is SDIO. Increase speed to standard 25MHz and obtain CID as well as RCA */
@@ -1030,7 +1070,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     {
         D(bug("[WiFi] error sending SEND_RELATIVE_ADDR\n"));
         FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
-        return NULL;
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
     }
 
     sdio->s_CardRCA = sdio->s_Res0 >> 16;
@@ -1057,4 +1097,86 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     D(bug("[WiFi] SDIO @ %08lx\n", (ULONG)sdio));
 
     return sdio;
+}
+
+/*
+ * The card's interrupt line as a status the receiver's poller can watch
+ * (after Tinic Uro's WiFiPi fork, commits 7f98752 and f97a098).  Only the
+ * host's status enable (IRPT_MASK) is set; IRPT_EN stays as it is, so no ARM
+ * interrupt is ever raised -- the line is only read.
+ */
+#define SDIO_CCCR_IENx      0x04
+#define SDIO_CCCR_IEN_M     0x01
+#define SDIO_CCCR_IEN_1     0x02
+#define SDIO_CCCR_IEN_2     0x04
+
+void sdio_card_int_expose(struct SDIO *sdio)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+
+    /* The card: master enable plus both functions, as brcmfmac claims them */
+    S_LOCK(sdio);
+    sdio->WriteByte(SD_FUNC_CIA, SDIO_CCCR_IENx, SDIO_CCCR_IEN_M | SDIO_CCCR_IEN_1 | SDIO_CCCR_IEN_2, sdio);
+    S_UNLOCK(sdio);
+
+    /* The host: the status enable only */
+    wr32(sdio->s_SDIO, EMMC_IRPT_MASK, rd32(sdio->s_SDIO, EMMC_IRPT_MASK) | SD_CARD_INTERRUPT);
+}
+
+BOOL sdio_card_asserting(struct SDIO *sdio)
+{
+    return (rd32(sdio->s_SDIO, EMMC_INTERRUPT) & SD_CARD_INTERRUPT) != 0;
+}
+
+/*
+ * Clear what raised the card's line.  Once its interrupts are enabled the
+ * firmware expects them serviced: with the line up and nobody clearing it,
+ * TX credits came back late and TX halved (57 -> 25 Mbit/s, Tinic Uro,
+ * 2026-09-18).  Called by the receiver before it reads frames, so a frame
+ * that lands after the last read raises the line again.
+ */
+#ifdef WIFI_TRACE
+/* TX trace (build.py --trace): last host-mailbox word and FC-change count */
+ULONG wifi_trace_hmb_last, wifi_trace_fcint;
+#endif
+
+ULONG sdio_service_card(struct SDIO *sdio)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    ULONG base = sdio->s_SDIOC->c_BaseAddress;
+    ULONG ints;
+
+    S_LOCK(sdio);
+    ints = sdio->Read32(base + SD_REG(intstatus), sdio);
+    if (ints != 0)
+        sdio->Write32(base + SD_REG(intstatus), ints, sdio);
+#ifdef WIFI_TRACE
+    if (ints & I_HMB_FC_CHANGE)
+        wifi_trace_fcint++;
+#endif
+    if (ints & I_HMB_HOST_INT)
+    {
+        /* brcmf_sdio_hostmail(): read the word, acknowledge the interrupt */
+        ULONG hmb = sdio->Read32(base + SD_REG(tohostmailboxdata), sdio);
+#ifdef WIFI_TRACE
+        wifi_trace_hmb_last = hmb;
+#endif
+        (void)hmb;
+        sdio->Write32(base + SD_REG(tosbmailbox), SMB_INT_ACK, sdio);
+    }
+    S_UNLOCK(sdio);
+
+    /*
+     * The host latches the card-interrupt status, and the bit is not
+     * write-1-to-clear (SDHCI 2.2.17; Tinic Uro measured it staying set).
+     * Toggling the status enable re-samples the line, the way SDHCI clears
+     * a card interrupt; a card still asserting sets it again at once.
+     */
+    {
+        ULONG mask = rd32(sdio->s_SDIO, EMMC_IRPT_MASK);
+
+        wr32(sdio->s_SDIO, EMMC_IRPT_MASK, mask & ~SD_CARD_INTERRUPT);
+        wr32(sdio->s_SDIO, EMMC_IRPT_MASK, mask | SD_CARD_INTERRUPT);
+    }
+    return ints;
 }
