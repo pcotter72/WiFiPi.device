@@ -10,6 +10,91 @@ from upstream's 0.x numbering at 1.0 to mark its added features; see
 FORK.md.  Upstream copyright is retained.
 
 
+1.11 (14.11.2026)
+  - DRAFT, NOT RELEASED.  OPEN, found 14.11.2026 on the A600 in the one
+    access point outage run on this build: (a) a scan sent after two
+    network stops that were refused (a test tool held the driver open) was
+    NOT answered for more than 244 s - no watchdog answer, cause unknown;
+    (b) after the access point was back the driver connected twice, was
+    dropped twice, got "rejected authentication" three times and then did
+    not try again for 12 minutes with the access point visible in every
+    scan (the reconnect code is the one of 1.10); whether the test's scans
+    every 20 s disturbed those reconnects is not known.
+  - A network scan (S2_GETNETWORKS) that the Wi-Fi chip does not finish is
+    answered after 12 s.  Up to 1.10 a scan
+    was answered only when the Wi-Fi chip reported its end, at CMD_FLUSH or
+    at S2_OFFLINE.  Measured 13.11.2026 on an A600 (Kickstart 47.115,
+    lwip-amiga, network online, access point switched off): a scan sent a
+    minute after the loss, while the driver was reconnecting, stayed
+    unanswered for 540 s - five minutes of them after the access point was
+    back - and a second request queued up behind it, until the network was
+    stopped.  A program that waits for the scan with DoIO() (CaffeineNet up
+    to 2.8) is frozen for that time.
+  - Scan watchdog: a scan that has not ended 12 s after it was sent to the
+    chip is answered with io_Error S2ERR_SOFTWARE (9), ios2_WireError
+    S2WERR_TOO_MANY_RETRIES (17), ios2_StatData NULL and ios2_DataLength 0.
+    Networks found up to then are not handed out.
+  - After a scan was given up, or flushed while the chip was still working
+    on it, no new scan is started until the chip reports the end of the old
+    one, at most 12 s later.  Scan requests that arrive meanwhile wait in the
+    queue and are started then; a late result of the old scan can so never
+    be taken for a result of the new one.
+  - The 12 s are a calibrated value, not a derived one: scans measured on
+    13./14.11.2026 took 4.2-4.3 s (interface not up, country DE, A1200),
+    4.6 s (interface not up, no country set, A1200) and 5.2-5.3 s
+    (associated, country DE, A600, with and without a running download);
+    the limit is at least twice the longest of them.  The measurements and
+    what would prove the value too short stand next to WIFI_SCAN_LIMIT_SECS
+    in src/wifipi.h.
+  - The scan request in flight is guarded by a semaphore of its own: the
+    receiver task (results, end of scan, watchdog) and CMD_FLUSH / S2_OFFLINE
+    in another task can no longer answer the same request twice or use it
+    after it was answered.
+  - A scan answered by CMD_FLUSH or S2_OFFLINE (IOERR_ABORTED) carries no
+    half-built network list any more (ios2_StatData NULL, ios2_DataLength 0).
+  - The connection log (wifilog, WIFIPI_GETCONNLOG) tells what happened to a
+    scan: "Scan 1 ended, status N, sync id ..." (first scan after a load
+    only), "Scan N ended with status N." (an end other than success),
+    "Scan N: the firmware refused the scan command (status N).", "Scan N: no
+    end after 12 s (N found, command answered|unanswered) - answered as
+    failed.", "The scan given up earlier has ended (status N, sync id ...).",
+    "The scan given up earlier sent no end within 12 s ...", "Scan N started
+    while a reconnect attempt is in flight." and "Reconnect attempt sent
+    while scan N is running.".
+  - Not changed, and still not safe: AbortIO() on a scan in flight.  A
+    client must not abort a scan request; with the watchdog it no longer
+    has a reason to.
+  - What the watchdog does not do: it does not make a scan succeed while
+    the driver is reconnecting - the scan is answered as failed and can be
+    repeated.  Why the chip sends no end of scan in that state is not known.
+  - Tested 14.11.2026, this source (12 s), on an A1200 with a
+    PiStorm32-lite (CM4, Emu68), OS 3.9, lwip-amiga, interface not up, driver
+    loaded from RAM: 70 of 70 scans answered with the list in 4.2-4.3 s and
+    unchanged free memory; a build that ignores the end of every third scan
+    (answered 9/17 after 12.0 and 12.1 s, the next scan held back until the
+    12 s drain was over, 14.2 s); a build with a 1 s limit (scans answered
+    9/17 after 1.1 s; wifipi-scan 1.3 return code 5, 1.2 return code 0);
+    CMD_FLUSH into 30 running scans from a task at priority 10 (30 of 30
+    IOERR_ABORTED without a list - with the source of 13.11. 27 of 30 still
+    carried one -, the cross-task case met twice).  On 13.11.2026 the same
+    steps with the limit of that day (15 s): 50 + 20 scans, 10 of 10 dropped
+    scans answered after 15.0-15.2 s, 35 of 35 with the 1 s limit, 70 of 70
+    flushes.
+  - Tested 14.11.2026 on an A600 with a PiStorm (Emu68), Kickstart 47.115,
+    lwip-amiga, Wi-Fi as the only link: the driver file swapped for this
+    build, reboot, associated, scans 5.2-5.3 s.  One access point outage with
+    a scan every 20 s: the two scans the firmware refused during a reconnect
+    answered 9/17 after 12.2 s; scans with the access point off answered in
+    0.6-2.5 s without a list; then the two open items at the top of this
+    entry.  A second run (network stopped twice from the menu while the
+    driver was connected, 23 scans): every scan answered with the list.
+  - Not tested: an access point outage without a scanner running (does the
+    driver rejoin by itself), S2_OFFLINE with a scan in flight beyond the
+    two answers of the outage run, RoadShow and MiamiDx, the Miami build
+    (CAOSwifi.mni, source touched, not rebuilt), other access points.
+  - tools: wifipi-scan 1.3 (return code 5 on a failed scan), see
+    tools/CHANGELOG.txt.
+
 1.10 (02.11.2026)
   - 5 GHz channels are 20 MHz wide by default: the firmware's "bw_cap" for
     the 5 GHz band is set during bring-up, with the radio taken down for it

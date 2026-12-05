@@ -573,6 +573,94 @@ struct TagItem * FindNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
     return found;
 }
 
+/* 1.11 - who may answer a scan request.
+ * wu_ScanRequest is the scan in flight.  It used to be replied from four places
+ * with nothing that kept two of them apart (the end of the scan in ProcessEvent
+ * tested the field, replied and only then cleared it).  Now there is one way to
+ * get hold of the request: ScanTake() hands it out and clears the field in one
+ * step, so whoever gets a non-NULL result owns the request and replies it, and
+ * nobody else can.
+ * The receiver task (ProcessEvent -> UpdateNetwork/FindNetwork, and the scan
+ * watchdog in the receiver loop) works on the request and on the client's pool
+ * behind it through local variables.  S2_OFFLINE and CMD_FLUSH run in the
+ * caller's task or in the unit task, both of which can preempt the receiver;
+ * the Miami build's wm_scan runs in the scanning tool's task.
+ * So everybody who works on the scan in flight holds wu_ScanSem while doing it
+ * and reads wu_ScanRequest afresh after getting the semaphore: the receiver
+ * around the whole ESCAN_RESULT event and around the watchdog, the others
+ * around their ScanTake().  A semaphore and not Forbid(), because UpdateNetwork
+ * allocates from the client's pool, and exec.doc says of AllocPooled and
+ * FreePooled (3.1, 3.9 and 3.2 alike): "Forbid() protection *will not work* in
+ * the future ... AllocPooled() may well break a Forbid() and as such can only
+ * be protected by a semaphore."
+ * Lock order: wu_Lock (the unit's command lock, held by S2_OFFLINE/CMD_FLUSH)
+ * before wu_ScanSem.  The receiver never takes wu_Lock and never waits for a
+ * firmware command while it holds wu_ScanSem; the others hold wu_ScanSem only
+ * for the ScanTake() itself.  Call ScanTake() with wu_ScanSem held. */
+struct IOSana2Req *ScanTake(struct WiFiUnit *unit)
+{
+    struct IOSana2Req *io;
+
+    io = unit->wu_ScanRequest;
+    unit->wu_ScanRequest = NULL;
+    return io;
+}
+
+/* The clock of the scan watchdog and of the drain time: timer.device's E-clock
+ * (ReadEClock), low longword, plus its ticks per second in *freq.  Not the
+ * system time, because that can be set while a scan hangs (SetSysTime; NetFinish
+ * runs sntp at every network start) - a step back would hold the watchdog off
+ * for as long as the step.  The low longword wraps after 2^32 / *freq seconds.
+ * Returns 0 with *freq 0 while the receiver has not published the timer yet
+ * (it does so before its loop starts and never takes it back, and scans are
+ * started from that loop only - so a scan always gets a real reading). */
+ULONG ScanClock(struct WiFiBase *base, ULONG *freq)
+{
+    struct TimerBase *TimerBase = base->w_TimerBase;
+    struct EClockVal ev;
+
+    if (TimerBase == NULL)
+    {
+        *freq = 0;
+        return 0;
+    }
+    *freq = ReadEClock(&ev);
+    return ev.ev_lo;
+}
+
+/* Whole seconds from the clock reading THEN to the reading NOW.  The difference
+ * is taken as a SIGNED number: THEN can be later than NOW - a drain armed by
+ * another task, or by the watchdog a few lines further up in the same pass,
+ * after this pass read the clock - and that must count as "no time passed".
+ * (The first 1.11 source took it unsigned: such a drain was nearly 2^32 ticks
+ * old at once and ended in the pass that armed it.)  Right as long as the two
+ * readings are less than 2^31 ticks apart, wrap of the counter included; the
+ * intervals measured here are 12 s and the clock is read at least every 8th
+ * pass of the receiver loop while one of them runs. */
+ULONG ScanElapsedSecs(ULONG now, ULONG then, ULONG freq)
+{
+    LONG d = (LONG)(now - then);
+
+    if (d <= 0 || freq == 0)
+        return 0;
+    return (ULONG)d / freq;
+}
+
+/* A scan was given up (watchdog, S2_OFFLINE, CMD_FLUSH) but the firmware was not
+ * told to stop it - it may still send results and its final event.  The next
+ * scan would take those for its own, so the receiver loop starts none until
+ * that final event has come or WIFI_SCAN_DRAIN_SECS have passed. */
+void ScanDrainArm(struct WiFiUnit *unit)
+{
+    ULONG freq;
+    ULONG e = ScanClock(unit->wu_Base, &freq);
+
+    if (freq == 0)              /* no clock, no deadline: do not block scans for ever */
+        return;
+    unit->wu_ScanDrainE = e;
+    unit->wu_ScanDraining = 1;
+}
+
 void UpdateNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
 {
     struct WiFiBase *WiFiBase = unit->wu_Base;
@@ -611,6 +699,7 @@ void UpdateNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
         io->ios2_WireError = S2WERR_BUFF_ERROR;
         io->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
         unit->wu_ScanRequest = NULL;
+        ScanDrainArm(unit);     /* 1.11: the firmware goes on scanning */
         ReplyMsg((struct Message *)io);
         return;
     }
@@ -640,6 +729,7 @@ void UpdateNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
         io->ios2_WireError = S2WERR_BUFF_ERROR;
         io->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
         unit->wu_ScanRequest = NULL;
+        ScanDrainArm(unit);     /* 1.11: the firmware goes on scanning */
         ReplyMsg((struct Message *)io);
         return;
     }
@@ -662,6 +752,7 @@ void UpdateNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
         io->ios2_WireError = S2WERR_BUFF_ERROR;
         io->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
         unit->wu_ScanRequest = NULL;
+        ScanDrainArm(unit);     /* 1.11: the firmware goes on scanning */
         ReplyMsg((struct Message *)io);
         return;
     }
@@ -675,6 +766,7 @@ void UpdateNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
         io->ios2_WireError = S2WERR_BUFF_ERROR;
         io->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
         unit->wu_ScanRequest = NULL;
+        ScanDrainArm(unit);     /* 1.11: the firmware goes on scanning */
         ReplyMsg((struct Message *)io);
         return;
     }
@@ -705,6 +797,7 @@ void UpdateNetwork(struct WiFiUnit *unit, struct BSSInfo *info)
             io->ios2_WireError = S2WERR_BUFF_ERROR;
             io->ios2_Req.io_Error = S2ERR_NO_RESOURCES;
             unit->wu_ScanRequest = NULL;
+            ScanDrainArm(unit);     /* 1.11: the firmware goes on scanning */
             ReplyMsg((struct Message *)io);
             return;
         }
@@ -895,25 +988,86 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
         case BRCMF_E_ESCAN_RESULT:
         {
             struct EScanResult *escan = (APTR)((ULONG)pe + sizeof(struct PacketEvent));
+            struct IOSana2Req *done = NULL;
+            ULONG serial = unit->wu_ScanSerial;
+            ULONG status = pe->e_Status;
+            ULONG syncid = LE16(escan->esr_SyncID);
+            int drainEnd = 0;
+            /* Only PARTIAL (8) carries results and keeps the scan going, as in
+               brcmfmac's escan handler: the end is the status, not the first
+               event that happens to have no BSS -- ending there lost the
+               5 GHz results that came after it (Tinic Uro, commit 87c34de). */
+            int final = (pe->e_Status != 8);
+#ifdef WIFI_INJECT_SCANDROP
+            int injected = 0;
+#endif
             //D(bug("[WiFi] EScan result. Length %ld, BSS count %ld\n", LE32(escan->esr_Length), LE16(escan->esr_BSSCount)));
 
+            /* 1.11: everything that touches the scan request or the client's
+               pool happens with wu_ScanSem held (see ScanTake).  The reply and
+               the log lines come after the release. */
+            ObtainSemaphore(&unit->wu_ScanSem);
+#ifdef WIFI_SCAN_SEMSTRESS
+            extern void delay_us(ULONG us, struct WiFiBase *WiFiBase);
+            /* TEST build only (build.py --sem-stress): hold the semaphore 20 ms
+               longer (busy wait, no Wait), so that a CMD_FLUSH sent into a
+               running scan meets it held often enough to be seen. */
+            delay_us(20000, base);
+#endif
+#ifdef WIFI_INJECT_SCANDROP
+            /* TEST build only (build.py --inject-scandrop): the final event of
+               every 3rd scan is treated as if it had never come, so that the
+               scan watchdog has to answer that scan. */
+            if (final && unit->wu_ScanRequest != NULL)
+            {
+                static ULONG injCount;
+                if (++injCount % 3 == 0)
+                {
+                    final = 0;
+                    injected = 1;
+                }
+            }
+#endif
             for (int i=0; i < LE16(escan->esr_BSSCount); i++)
             {
                 UpdateNetwork(unit, &escan->esr_BSSInfo[i]);
             }
 
-            /* Only PARTIAL (8) carries results and keeps the scan going, as in
-               brcmfmac's escan handler: the end is the status, not the first
-               event that happens to have no BSS -- ending there lost the
-               5 GHz results that came after it (Tinic Uro, commit 87c34de). */
-            if (pe->e_Status != 8)
+            if (final)
             {
                 // Scan complete
-                if (unit->wu_ScanRequest)
+                done = ScanTake(unit);
+                if (done == NULL && unit->wu_ScanDraining)
                 {
-                    ReplyMsg((struct Message *)unit->wu_ScanRequest);
-                    unit->wu_ScanRequest = NULL;
+                    /* the end of a scan that was given up earlier */
+                    unit->wu_ScanDraining = 0;
+                    drainEnd = 1;
                 }
+            }
+            ReleaseSemaphore(&unit->wu_ScanSem);
+
+            if (done)
+                ReplyMsg((struct Message *)done);
+
+#ifdef WIFI_INJECT_SCANDROP
+            if (injected)
+                CLOG(base, "TEST: final event of scan %ld dropped (status %ld)", serial, status);
+#endif
+            if (final)
+            {
+                /* once per load: does the firmware echo the sync id (0x1234)? */
+                static UBYTE syncLogged;
+                if (done && !syncLogged)
+                {
+                    syncLogged = 1;
+                    CLOG(base, "Scan %ld ended, status %ld, sync id 0x%lx (sent 0x1234).",
+                         serial, status, syncid);
+                }
+                else if (drainEnd)
+                    CLOG(base, "The scan given up earlier has ended (status %ld, sync id 0x%lx).",
+                         status, syncid);
+                else if (status != 0)
+                    CLOG(base, "Scan %ld ended with status %ld.", serial, status);
             }
             break;
         }
@@ -1190,6 +1344,23 @@ ULONG ProcessPacket(struct SDIO *sdio, struct Packet *pkt)
         { 
             // Control channel contains commands only. Get it.
             struct PacketCmd *cmd = (APTR)&buffer[pkt->c_DataOffset];
+
+            /* 1.11: the "escan" that starts a scan is sent without a waiter
+               (PacketSetVarAsync), so its answer matches nothing in the list
+               below and was thrown away unseen.  Note that it came, and say so
+               when the firmware refused the command - then no scan runs and
+               only the watchdog answers the request. */
+            {
+                struct WiFiUnit *su = sdio->s_WiFiBase ? sdio->s_WiFiBase->w_Unit : NULL;
+                if (su != NULL && su->wu_ScanRequest != NULL && !su->wu_ScanAnswered &&
+                    cmd->c_ID == LE16(su->wu_ScanCmdID))
+                {
+                    su->wu_ScanAnswered = 1;
+                    if (cmd->c_Flags & LE16(BCDC_DCMD_ERROR))
+                        CLOG(sdio->s_WiFiBase, "Scan %ld: the firmware refused the scan command (status %ld).",
+                             su->wu_ScanSerial, (LONG)LE32(cmd->c_Status));
+                }
+            }
 
             // Go through control wait list. If message is found with given ID, reply it
             // No need to lock the list, it is accessed only in this task
@@ -1647,6 +1818,10 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                 }
                 WiFiBase->w_RejoinInFlight = 1;
                 WiFiBase->w_RejoinFiredAt = now;
+                /* 1.11, for the log: does a join end a running scan in the firmware? */
+                if (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_ScanRequest != NULL)
+                    CLOG(WiFiBase, "Reconnect attempt sent while scan %ld is running.",
+                         WiFiBase->w_Unit->wu_ScanSerial);
                 PacketSetVarAsync(sdio, "join", &WiFiBase->w_RejoinParams,
                                   sizeof(struct ExtJoinParams));
             }
@@ -1800,12 +1975,85 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
         /* SANA-II background scan: driven by S2_GETNETWORKS via wu_ScanQueue,
          * which only the unit task creates.  The MNI build has no unit task
          * (wu_ScanQueue is NULL), so this would GetMsg(NULL) and crash. */
-        if (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_ScanRequest == NULL)
+        if (WiFiBase->w_Unit)
         {
-            struct IOSana2Req *io = (struct IOSana2Req *)GetMsg(WiFiBase->w_Unit->wu_ScanQueue);
-            if (io)
+            struct WiFiUnit *su = WiFiBase->w_Unit;
+
+            /* The clock is read on every 8th pass only: ReadEClock reads the
+             * CIAs, a slow bus access on a PiStorm, and this loop can spin fast
+             * under traffic.  Idle passes are 20 ms apart, so the limit and the
+             * drain time are met to about 0.2 s. */
+            static UBYTE scanPass;
+
+            if ((su->wu_ScanRequest != NULL || su->wu_ScanDraining) && (++scanPass & 7) == 0)
             {
-                StartNetworkScan(io);
+                ULONG efreq;
+                ULONG enow = ScanClock(WiFiBase, &efreq);
+
+                /* 1.11 scan watchdog: a scan that has not ended after
+                 * WIFI_SCAN_LIMIT_SECS is answered as failed.  wu_ScanStartE is
+                 * written by this task only (StartNetworkScan). */
+                if (su->wu_ScanRequest != NULL && su->wu_ScanTimed &&
+                    ScanElapsedSecs(enow, su->wu_ScanStartE, efreq) >= WIFI_SCAN_LIMIT_SECS)
+                {
+                    struct IOSana2Req *late;
+                    ULONG serial = su->wu_ScanSerial;
+                    ULONG got = 0;
+                    ULONG answered = su->wu_ScanAnswered;
+
+                    ObtainSemaphore(&su->wu_ScanSem);
+                    late = ScanTake(su);
+                    if (late != NULL)
+                    {
+                        got = late->ios2_DataLength;
+                        late->ios2_Req.io_Error = S2ERR_SOFTWARE;
+                        late->ios2_WireError = S2WERR_TOO_MANY_RETRIES;
+                        /* the partial list lives in the client's pool, which the
+                         * client deletes; it is not handed out as a result */
+                        late->ios2_StatData = NULL;
+                        late->ios2_DataLength = 0;
+                        ScanDrainArm(su);
+                    }
+                    ReleaseSemaphore(&su->wu_ScanSem);
+                    if (late != NULL)
+                    {
+                        ReplyMsg((struct Message *)late);
+                        CLOG(WiFiBase, "Scan %ld: no end after %ld s (%ld found, command %s) - answered as failed.",
+                             serial, (ULONG)WIFI_SCAN_LIMIT_SECS, got,
+                             (ULONG)(answered ? "answered" : "unanswered"));
+                    }
+                }
+
+                /* the scan given up never sent its end: stop waiting for it */
+                if (su->wu_ScanDraining &&
+                    ScanElapsedSecs(enow, su->wu_ScanDrainE, efreq) >= WIFI_SCAN_DRAIN_SECS)
+                {
+                    su->wu_ScanDraining = 0;
+                    CLOG(WiFiBase, "The scan given up earlier sent no end within %ld s; scans may start again.",
+                         (ULONG)WIFI_SCAN_DRAIN_SECS);
+                }
+            }
+
+            /* Start the next queued scan.  Taking it off the queue and making
+             * it the scan in flight happens with wu_ScanSem held, as one step
+             * for S2_OFFLINE/CMD_FLUSH (FlushScans in unit.c holds the semaphore
+             * while it takes the scan in flight and empties the queue).  The
+             * look at the queue before that is only there to keep the semaphore
+             * out of every idle pass; a request that arrives just after it is
+             * found on the next pass. */
+            if (su->wu_ScanRequest == NULL && !su->wu_ScanDraining &&
+                su->wu_ScanQueue->mp_MsgList.lh_TailPred != (struct Node *)&su->wu_ScanQueue->mp_MsgList)
+            {
+                ObtainSemaphore(&su->wu_ScanSem);
+                if (su->wu_ScanRequest == NULL && !su->wu_ScanDraining)
+                {
+                    struct IOSana2Req *io = (struct IOSana2Req *)GetMsg(su->wu_ScanQueue);
+                    if (io)
+                    {
+                        StartNetworkScan(io);
+                    }
+                }
+                ReleaseSemaphore(&su->wu_ScanSem);
             }
         }
 #endif
@@ -3639,10 +3887,26 @@ void StartNetworkScan(struct IOSana2Req *io)
     io->ios2_DataLength = 0;
     io->ios2_StatData = NULL;
 
+    /* 1.11: start time and number of this scan for the watchdog and the log,
+       set before the request becomes visible as the scan in flight */
+    {
+        ULONG efreq;
+        unit->wu_ScanStartE = ScanClock(base, &efreq);
+        unit->wu_ScanTimed = (efreq != 0);      /* no reading, no watchdog for this scan */
+    }
+    unit->wu_ScanSerial++;
+    unit->wu_ScanAnswered = 0;
+    unit->wu_ScanCmdID = 0;
+
     unit->wu_ScanRequest = io;
+
+    if (base->w_RejoinInFlight)
+        CLOG(base, "Scan %ld started while a reconnect attempt is in flight.", unit->wu_ScanSerial);
 
     PacketCmdIntAsync(sdio, BRCMF_C_SET_PASSIVE_SCAN, 0);
     PacketSetVarAsync(sdio, "escan", data, sizeof(params));
+    /* the id the "escan" command went out with (PacketSetVarAsync: ++s_CmdID) */
+    unit->wu_ScanCmdID = sdio->s_CmdID;
     
     if(networkName)
         FreeVecPooled(base->w_MemPool, data);

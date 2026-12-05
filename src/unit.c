@@ -1063,6 +1063,63 @@ static int Do_S2_GETNETWORKINFO(struct IOSana2Req *io)
     return 1;
 }
 
+/* 1.11: answer the scan in flight and every queued scan with IOERR_ABORTED.
+ * wu_ScanSem is held across both steps.  The receiver may be filling the scan
+ * in flight in right now (see ScanTake in packet.c), and it takes a request off
+ * the queue and makes it the scan in flight with the semaphore held too - so no
+ * request can slip from the queue into flight between the two steps here.
+ * Inside the semaphore: ScanTake, ScanDrainArm (ReadEClock), and under Disable
+ * GetMsg/ReplyMsg for the queue - nothing that waits.  The scan that was in
+ * flight is replied after the release.  The firmware goes on with it, so no new
+ * scan is started until its final event or the drain time (ScanDrainArm).
+ * Called from HandleRequest: the caller's task or the unit task, holding
+ * wu_Lock.  Lock order: wu_Lock, then wu_ScanSem. */
+static void FlushScans(struct WiFiUnit *unit)
+{
+    struct ExecBase *SysBase = unit->wu_Base->w_SysBase;
+    struct IOSana2Req *req, *inflight;
+#ifdef WIFI_SCAN_SEMSTRESS
+    /* TEST build only (build.py --sem-stress): say when the semaphore was held */
+    int waited = 0;
+
+    if (!AttemptSemaphore(&unit->wu_ScanSem))
+    {
+        waited = 1;
+        ObtainSemaphore(&unit->wu_ScanSem);
+    }
+#else
+    ObtainSemaphore(&unit->wu_ScanSem);
+#endif
+    inflight = ScanTake(unit);
+    if (inflight != NULL)
+        ScanDrainArm(unit);
+
+    Disable();
+    while ((req = (struct IOSana2Req *)GetMsg(unit->wu_ScanQueue)))
+    {
+        req->ios2_Req.io_Error = IOERR_ABORTED;
+        req->ios2_WireError = 0;
+        ReplyMsg((struct Message *)req);
+    }
+    Enable();
+    ReleaseSemaphore(&unit->wu_ScanSem);
+
+    if (inflight != NULL)
+    {
+        inflight->ios2_Req.io_Error = IOERR_ABORTED;
+        inflight->ios2_WireError = 0;
+        /* no half-built list in an aborted request, as in the watchdog's answer:
+           what was collected stays in the client's pool, which the client deletes */
+        inflight->ios2_StatData = NULL;
+        inflight->ios2_DataLength = 0;
+        ReplyMsg((struct Message *)inflight);
+    }
+#ifdef WIFI_SCAN_SEMSTRESS
+    if (waited)
+        CLOG(unit->wu_Base, "TEST: a flush waited for the scan semaphore.");
+#endif
+}
+
 static int Do_CMD_FLUSH(struct IOSana2Req *io)
 {
     struct WiFiUnit *unit = (struct WiFiUnit *)io->ios2_Req.io_Unit;
@@ -1081,25 +1138,8 @@ static int Do_CMD_FLUSH(struct IOSana2Req *io)
         ReplyMsg((struct Message *)req);
     }
 
-    /* Flush network scan requests */
-    Disable();
-    if (unit->wu_ScanRequest != NULL)
-    {
-        req = unit->wu_ScanRequest;
-        req->ios2_Req.io_Error = IOERR_ABORTED;
-        req->ios2_WireError = 0;
-        ReplyMsg((struct Message *)req);
-        unit->wu_ScanRequest = NULL;
-    }
-
-    /* Flush scan queue */
-    while ((req = (struct IOSana2Req *)GetMsg(unit->wu_ScanQueue)))
-    {
-        req->ios2_Req.io_Error = IOERR_ABORTED;
-        req->ios2_WireError = 0;
-        ReplyMsg((struct Message *)req);
-    }
-    Enable();
+    /* Flush network scan requests: the scan in flight and the scan queue */
+    FlushScans(unit);
 
     /* For every opener, flush orphan and even queues */
     ForeachNode(&unit->wu_Openers, opener)
@@ -1598,25 +1638,8 @@ static int Do_S2_OFFLINE(struct IOSana2Req *io)
     WiFiBase->w_RejoinInFlight = 0;
     WiFiBase->w_RejoinMisses = 0;
 
-    /* Flush network scan requests */
-    Disable();
-    if (unit->wu_ScanRequest != NULL)
-    {
-        req = unit->wu_ScanRequest;
-        req->ios2_Req.io_Error = IOERR_ABORTED;
-        req->ios2_WireError = 0;
-        ReplyMsg((struct Message *)req);
-        unit->wu_ScanRequest = NULL;
-    }
-
-    /* Flush scan queue */
-    while ((req = (struct IOSana2Req *)GetMsg(unit->wu_ScanQueue)))
-    {
-        req->ios2_Req.io_Error = IOERR_ABORTED;
-        req->ios2_WireError = 0;
-        ReplyMsg((struct Message *)req);
-    }
-    Enable();
+    /* Flush network scan requests: the scan in flight and the scan queue */
+    FlushScans(unit);
 
     /* Flush and cancel all write requests */
     while ((req = (struct IOSana2Req *)GetMsg(sdio->s_SenderPort)))

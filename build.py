@@ -50,7 +50,7 @@ INCS = f"-I include -I {EMU68} -I {NDK}"
 
 # No git repo here, so synthesise the $VER string CMake/verstring.cmake builds.
 # Fork version line (1.x) deliberately deviates from upstream's 0.x numbering.
-VERSTRING = "$VER: CAOSwifi 1.10 (02.11.2026)"
+VERSTRING = "$VER: CAOSwifi 1.11 (14.11.2026)"
 
 # Two build variants:
 #   release (default)   -> WIFI_QUIET: D(bug(...)) logging compiled out (silent,
@@ -111,6 +111,39 @@ if "--inject-drop" in sys.argv:
 for _a in sys.argv:                 # --bw5g=N: retired in 1.10 / mni 1.8 (02.11.2026): the width is
     if _a.startswith("--bw5g="):    # ENV:CAOSwifi/Width5G (20 default, 40, 80) in every build
         sys.exit("--bw5g is retired: set ENV:CAOSwifi/Width5G to 20, 40 or 80 instead")
+#   --inject-scandrop  -> TEST (13.11.2026): the final ESCAN_RESULT of every 3rd scan
+#                          is ignored, so the 1.11 scan watchdog must answer that
+#                          scan; '.scandrop' suffix, id string says TEST.
+#   --scan-limit-1s    -> TEST (13.11.2026): scan watchdog limit 1 s, below a normal
+#                          scan (4-5 s measured), so every scan is given up while it
+#                          runs and its results and final event arrive late;
+#                          '.limit1' suffix, id string says TEST.
+#   --sem-stress       -> TEST (13.11.2026): the receiver holds the scan semaphore
+#                          20 ms longer per ESCAN event and a flush logs when it had
+#                          to wait for it; for scanwatch's FLUSH run; '.semstress'.
+#   --no-country       -> TEST (13.11.2026): the country in Wireless.prefs is ignored, so
+#                          the firmware scans with its default (5 GHz passively); to
+#                          time such a scan for the watchdog limit; '.nocountry'.
+if "--no-country" in sys.argv:
+    CFLAGS += " -DWIFI_TEST_NO_COUNTRY"
+    OUT += ".nocountry"
+    VERSTRING += " TEST nocountry"
+    print(f"=== + NO COUNTRY (prefs country ignored) -> '{OUT}' ===")
+if "--sem-stress" in sys.argv:
+    CFLAGS += " -DWIFI_SCAN_SEMSTRESS"
+    OUT += ".semstress"
+    VERSTRING += " TEST semstress"
+    print(f"=== + SEM STRESS (scan semaphore held 20 ms per event, flush logs a wait) -> '{OUT}' ===")
+if "--inject-scandrop" in sys.argv:
+    CFLAGS += " -DWIFI_INJECT_SCANDROP"
+    OUT += ".scandrop"
+    VERSTRING += " TEST scandrop"
+    print(f"=== + INJECT SCANDROP (final event of every 3rd scan ignored) -> '{OUT}' ===")
+if "--scan-limit-1s" in sys.argv:
+    CFLAGS += " -DWIFI_SCAN_LIMIT_SECS=1"
+    OUT += ".limit1"
+    VERSTRING += " TEST limit1"
+    print(f"=== + SCAN LIMIT 1 s (every scan is given up mid-flight) -> '{OUT}' ===")
 if "--fchold" in sys.argv:
     CFLAGS += " -DWIFI_FC_HOLD"
     OUT += ".fc"

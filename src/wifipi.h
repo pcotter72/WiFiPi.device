@@ -22,7 +22,7 @@
 #define XSTR(s) STR(s)
 
 #define WIFIPI_VERSION  1     /* fork: deviates from upstream 0.x line */
-#define WIFIPI_REVISION 10
+#define WIFIPI_REVISION 11
 #define WIFIPI_PRIORITY -100
 
 struct WiFiUnit;
@@ -62,6 +62,58 @@ struct NetworkConfig {
 #define WIFI_REJOIN_PAUSE2_SECS     5
 #define WIFI_REJOIN_PAUSE_SECS      10
 #define WIFI_REJOIN_WATCHDOG_SECS   20
+
+/* Scan watchdog (1.11).  A scan request (S2_GETNETWORKS) is answered when the
+ * firmware sends the final ESCAN_RESULT event.  Up to 1.10 nothing else ever
+ * answered it: measured on an A600 on 13.11.2026 (network online, access
+ * point switched off), a scan sent a minute after the loss stayed unanswered
+ * for 540 s, until S2_OFFLINE.  Now the receiver loop answers a scan that has
+ * not ended after WIFI_SCAN_LIMIT_SECS with S2ERR_SOFTWARE /
+ * S2WERR_TOO_MANY_RETRIES, and starts no further scan while the abandoned one
+ * may still send events: until its final event, at most WIFI_SCAN_DRAIN_SECS.
+ * CALIBRATED CONSTANTS (12 s, chosen 14.11.2026), not derived ones.  Measured
+ * time from S2_GETNETWORKS to its answer, one access point with a 2.4 GHz and
+ * a 5 GHz network in range, every scan ending with a list:
+ *   interface not up, country DE   4.2-4.3 s  (A1200, 1.10 and 1.11, 13./14.11.,
+ *                                              203 scans: 198 x 4.2, 5 x 4.3;
+ *                                              the first scan after a driver
+ *                                              load included)
+ *   interface not up, no country   4.6 s      (A1200, 14.11., 20 scans)
+ *   associated, country DE         5.2-5.3 s  (A600, 1.10, 13.11., 110 scans:
+ *                                              22 x 5.2, 88 x 5.3; 30 of them
+ *                                              under running downloads; and
+ *                                              1.11, 14.11., 10 scans: 5 x 5.2,
+ *                                              5 x 5.3)
+ *   online, not associated, DE     5.2-5.3 s  (A600, 1.11, 14.11., 45 scans: the
+ *                                              driver had given up reconnecting
+ *                                              or the stack was stopped; 7 x 5.2,
+ *                                              38 x 5.3)
+ *   one scan during which the driver rejoined the access point: 4.9 s (A600)
+ * (counted from the scanwatch logs in NetworkPrefs/test of 13. and 14.11.2026)
+ *   associated, no country         NOT measured (5.7 s if the two additions
+ *                                              simply add up - an estimate)
+ * Rule used: twice the longest scan, at least 10 s -> 12 s covers the
+ * estimated case by the same factor.  The drain time is the same number: an
+ * abandoned scan is a scan and ends within the same time.
+ * What would falsify the value: a scan that ends WITH a network list more than
+ * 12 s after it was sent (the connection log then shows "Scan N: no end after
+ * 12 s ..." followed by "The scan given up earlier has ended (status 0 ...)").
+ * Seen firing on a machine: A1200, 14.11.2026, test build that ignores the
+ * end of every third scan - answered after 12.0 and 12.1 s, the next scan
+ * started when the 12 s drain was over; and A600, 14.11.2026, access point
+ * switched off: two scans the firmware refused while a reconnect was in
+ * flight (status -16) were answered after 12.2 s.
+ * NOT covered by the watchdog, seen once (A600, 14.11.2026, 08:54:47): a scan
+ * that was never answered in 244 s - cause not found, see
+ * REPRO-SCAN39-2026-11-14.txt.  The watchdog times a scan the receiver task
+ * has started; a request that does not get that far is outside its reach.
+ * Not measured: scans while the driver reconnects after an access point loss,
+ * other access points and channel plans, the Pi 3 / Zero 2 radios.
+ * build.py --scan-limit-1s sets the limit to 1 for a test build. */
+#ifndef WIFI_SCAN_LIMIT_SECS
+#define WIFI_SCAN_LIMIT_SECS        12
+#endif
+#define WIFI_SCAN_DRAIN_SECS        12
 
 /* Connection-event log ring (struct ConnLog, CONNLOG_LINES/LINELEN) — filled by
  * ProcessEvent / Connect, drained by the 'wifilog' tool.  The canonical layout
@@ -248,6 +300,25 @@ struct WiFiUnit
     UBYTE *                 wu_AssocIE;
     UWORD                   wu_AssocIELength;
     UBYTE *                 wu_WPAInfo;
+
+    /* 1.11: held by whoever works on the scan in flight (wu_ScanRequest) or on
+     * the client's pool behind it - see ScanTake() in packet.c.  Initialised
+     * with the unit in init.c, for the SANA-II and the Miami build alike. */
+    struct SignalSemaphore  wu_ScanSem;
+
+    /* 1.11 scan watchdog, see WIFI_SCAN_LIMIT_SECS.  None of these points into
+     * the scan request; the unit is allocated cleared. */
+    ULONG                   wu_ScanStartE;      /* E-clock (low longword) when the scan in */
+                                                /* flight was sent                         */
+    ULONG                   wu_ScanDrainE;      /* E-clock when a scan was given up: no    */
+                                                /* scan start for WIFI_SCAN_DRAIN_SECS ... */
+    ULONG                   wu_ScanSerial;      /* number of the scan, for the log         */
+    UWORD                   wu_ScanCmdID;       /* id of the in-flight scan's "escan" cmd  */
+    UBYTE                   wu_ScanDraining;    /* ... while an abandoned scan may still   */
+                                                /* send events                             */
+    UBYTE                   wu_ScanAnswered;    /* the firmware answered that command      */
+    UBYTE                   wu_ScanTimed;       /* wu_ScanStartE is a real clock reading   */
+    UBYTE                   wu_ScanPad;
 };
 
 struct MulticastRange {
@@ -386,6 +457,13 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
  * only fires on connection control-plane events.  Retrieved via the 'wifilog'
  * tool (WIFIPI_GETCONNLOG). */
 void ConnLog(struct WiFiBase *base, CONST_STRPTR fmt, ULONG *args);
+
+/* 1.11: the one way to get hold of the in-flight scan request, and the drain
+ * that follows a scan that was given up (both in packet.c). */
+struct IOSana2Req *ScanTake(struct WiFiUnit *unit);
+void ScanDrainArm(struct WiFiUnit *unit);
+ULONG ScanClock(struct WiFiBase *base, ULONG *freq);
+ULONG ScanElapsedSecs(ULONG now, ULONG then, ULONG freq);
 
 #define CLOG(base, string, ...) \
     do { ULONG _cla[] = {0, __VA_ARGS__}; ConnLog((base), (CONST_STRPTR)(string), &_cla[1]); } while(0)

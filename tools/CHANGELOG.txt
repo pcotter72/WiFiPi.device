@@ -58,6 +58,13 @@ wifipi-scan 1.2 (26.10.2026)
   - Online scan opens CAOSwifi.mni first, then wifipi.mni, and prints the
     name of the library it used.
 
+wifipi-scan 1.3 (14.11.2026)
+  - A scan that fails ("Scan failed (error N, wire N)") ends with return
+    code 5 (WARN).  Up to 1.2 the return code was 0, so a script could not
+    tell a failed scan from one that found nothing.  A scan that finds no
+    network is still return code 0.  Wanted now because CAOSwifi.device 1.11
+    answers a scan the Wi-Fi chip does not finish with error 9, wire 17.
+
 
 wifipi-stats 1.1 (25.10.2026)
   - Default device is CAOSwifi.device (pass wifipi.device or an .mni name

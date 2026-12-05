@@ -769,6 +769,12 @@ void ParseConfig(struct WiFiBase *WiFiBase)
                         remaining--;
                     }
                     WiFiBase->w_NetworkConfig.nc_Country[i] = 0;
+#ifdef WIFI_TEST_NO_COUNTRY
+                    /* TEST build only (build.py --no-country): as if the prefs file
+                     * named no country - no "country" is sent to the firmware, in
+                     * ensure_radio_up and in the connect path alike. */
+                    WiFiBase->w_NetworkConfig.nc_Country[0] = 0;
+#endif
                     /* Discard any over-long remainder of the code. */
                     while (remaining > 0 &&
                            *config != ' ' && *config != '\t' &&
@@ -1140,6 +1146,7 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
                 unit->wu_Base = WiFiBase;
 
                 InitSemaphore(&unit->wu_Lock);
+                InitSemaphore(&unit->wu_ScanSem);   /* 1.11, before any scan can start */
                 _NewList(&unit->wu_Openers);
                 _NewList(&unit->wu_MulticastRanges);
                 _NewList(&unit->wu_TypeTrackers);

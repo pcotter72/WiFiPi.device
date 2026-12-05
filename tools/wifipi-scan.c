@@ -32,7 +32,7 @@ struct DosLibrary *DOSBase;
 struct Library    *UtilityBase;
 
 static const char verTag[] __attribute__((used)) =
-    "$VER: wifipi-scan 1.2 (26.10.2026) by Pedro Cotter";
+    "$VER: wifipi-scan 1.3 (14.11.2026) by Pedro Cotter";
 
 #define MNI_MAX_SCAN 48
 
@@ -167,9 +167,11 @@ int main(int argc, char **argv)
     io->ios2_StatData       = NULL;
     DoIO((struct IORequest *)io);
 
+    rc = RETURN_OK;
     if (io->ios2_Req.io_Error) {
         Printf((CONST_STRPTR)"Scan failed (error %ld, wire %ld)\n",
                (LONG)io->ios2_Req.io_Error, (LONG)io->ios2_WireError);
+        rc = RETURN_WARN;       /* 1.3: a failed scan is RC 5; 1.2 returned 0 */
     } else {
         ULONG count = io->ios2_DataLength;
         struct TagItem **nets = (struct TagItem **)io->ios2_StatData;
@@ -192,7 +194,6 @@ int main(int argc, char **argv)
 
     DeletePool(pool);
     pool = NULL;
-    rc = RETURN_OK;
 
 cleanup:
     if (pool)            DeletePool(pool);
