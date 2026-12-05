@@ -1,0 +1,113 @@
+# CAOSwifi.device
+
+A SANA-II network driver for the Raspberry Pi onboard Broadcom CYW43xx SDIO
+Wi-Fi (Pi 3 / 4 / CM4 / Zero 2 W) on Amigas with a PiStorm running Emu68.
+It works with any SANA-II TCP/IP stack; tested with lwip-amiga, Roadshow 1.15
+and Miami Deluxe.
+
+This is the CaffeineOS fork of Michal Schulz's
+[WiFiPi.device](https://github.com/michalsc/WiFiPi.device), forked at commit
+`1752e4f`. Up to 1.6 it was released as WiFiPi.device; since 1.7 it is called
+CAOSwifi.device so that it can be installed next to the upstream
+`wifipi.device`. The fork's version line (1.x) is separate from upstream's 0.x.
+All credit for the core driver goes to Michal Schulz; the code is derived in
+part from OpenBSD's `bwfm(4)`, and the receive/transmit speed work of 1.6 is
+ported from [Tinic Uro's fork](https://github.com/tinic/WiFiPi.device).
+[FORK.md](FORK.md) says what came from where.
+
+## Branches and tags
+
+| | |
+|---|---|
+| `caoswifi` (default) | the fork |
+| `main` | upstream, unchanged |
+| tag `caoswifi-1.10` | **CAOSwifi.device 1.10 (02.11.2026), the released driver** |
+| tag `caoswifi-1.11-draft` | 1.11, a draft, **not released** (open points at the top of [CHANGELOG.txt](CHANGELOG.txt)) |
+
+## What the fork adds
+
+- WPA / WPA2-PSK through the firmware's internal supplicant: no separate
+  WirelessManager is needed.
+- Configuration from `ENV:Sys/Wireless.prefs` (wpa_supplicant style: SSID,
+  passphrase or 64-hex-digit PMK, `key_mgmt`, regulatory `country`).
+- Automatic reconnect: after the access point drops, the driver rejoins by
+  itself (after 2 s, 5 s, then every 10 s) until the network is back, without
+  reporting the drop to the stack; never after a wrong password.
+- Network scanning (`S2_GETNETWORKS`, both bands).
+- `S2_GETSPECIALSTATS`: RSSI, noise, TX rate and channel.
+- A connection-event log with plain-language connect traces and
+  wrong-password diagnosis.
+- Faster receive and transmit (1.6, from Tinic Uro's fork).
+- SDIO card init that follows the SDIO protocol (CMD5 repeated until the chip
+  is ready), so a reload of the driver and a cold boot on a Pi 3 work; a failed
+  init returns `IOERR_OPENFAIL`, and the chip is powered off when the driver
+  unloads.
+- `S2EVENT_CONNECT` only once the join is complete: link up, WPA keys
+  installed, join-complete event (1.8).
+- Firmware commands time out after 2.5 s instead of hanging the caller, and
+  the bring-up recovers from a lost answer (1.9).
+- 5 GHz channels are 20 MHz wide by default; `ENV:CAOSwifi/Width5G` = `40` or
+  `80` widens them (1.10).
+- Pi Zero W entry in the firmware table.
+
+The full history is in [CHANGELOG.txt](CHANGELOG.txt).
+
+## Requirements
+
+- An Amiga with a PiStorm and Emu68 (the driver uses `devicetree.resource`).
+- The Broadcom firmware, CLM blob and NVRAM file for the Pi model, in
+  [firmware/](firmware/). The 43455 firmware (Pi 3A+/3B+/4/CM4) is
+  deliberately kept at 7.45.234: newer Raspberry Pi OS builds lack the
+  firmware-internal supplicant this driver needs. Do not replace it.
+- AmigaOS 3.x.
+
+## Installing and configuring
+
+1. Copy `CAOSwifi.device` to `DEVS:Networks/`.
+2. Put the network into `ENV:Sys/Wireless.prefs` (and `ENVARC:Sys/` to keep
+   it), for example:
+
+   ```
+   country=DE
+   network={
+       ssid="MyNetwork"
+       psk="my passphrase"
+       key_mgmt=WPA-PSK
+   }
+   ```
+
+3. Point the TCP/IP stack at `CAOSwifi.device`, unit 0.
+4. Optional, 5 GHz channel width: `MakeDir ENVARC:CAOSwifi ENV:CAOSwifi`,
+   then `SetEnv SAVE CAOSwifi/Width5G 80`, then restart the network.
+
+For the CM4's external antenna see [WiFi.md](WiFi.md).
+
+## Building
+
+[build.py](build.py) builds the driver without CMake, with bebbo's / AmigaPorts'
+`m68k-amigaos-gcc` 6.5.0b, from an MSYS bash on Windows:
+
+```
+AMIGA_GCC=/d/amiga-gcc-amiga6 python build.py           # CAOSwifi.device (release, quiet)
+AMIGA_GCC=/d/amiga-gcc-amiga6 python build.py --sashimi # verbose build for Sashimi
+cd tools && python build.py                              # wifipi-stats, wifipi-scan, wifilog
+```
+
+`AMIGA_GCC` is the toolchain's install root (default `/d/amiga-gcc-amiga6`).
+Built this way, tag `caoswifi-1.10` gives the released binary byte for byte
+(45580 bytes, CRC32 `A65291FC`). The devicetree headers the build needs are in
+`include/`, so the `devicetree.resource` submodule does not have to be checked
+out. `CMakeLists.txt` is upstream's and is not used by this fork.
+
+## Tools
+
+In [tools/](tools/), see [tools/README.txt](tools/README.txt):
+
+- `wifipi-stats`: a small window with link and traffic statistics.
+- `wifipi-scan`: lists the networks in range.
+- `wifilog`: a daemon that writes the driver's connection log.
+
+## License
+
+[Mozilla Public License 2.0](LICENSE), like upstream. The original copyright
+notices are kept; the fork's additions are released under the same license.
