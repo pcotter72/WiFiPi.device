@@ -21,8 +21,10 @@ ported from [Tinic Uro's fork](https://github.com/tinic/WiFiPi.device).
 |---|---|
 | `caoswifi` (default) | the fork |
 | `main` | upstream, unchanged |
-| tag `caoswifi-1.10` | **CAOSwifi.device 1.10 (02.11.2026), the released driver** |
+| tag `caoswifi-1.13` | **CAOSwifi.device 1.13 (10.12.2026), the newest driver** |
+| tag `caoswifi-1.12` | CAOSwifi.device 1.12 (06.12.2026) |
 | tag `caoswifi-1.11-draft` | 1.11, a draft, **not released** (open points at the top of [CHANGELOG.txt](CHANGELOG.txt)) |
+| tag `caoswifi-1.10` | CAOSwifi.device 1.10 (02.11.2026) |
 
 ## What the fork adds
 
@@ -40,14 +42,19 @@ ported from [Tinic Uro's fork](https://github.com/tinic/WiFiPi.device).
 - Faster receive and transmit (1.6, from Tinic Uro's fork).
 - SDIO card init that follows the SDIO protocol (CMD5 repeated until the chip
   is ready), so a reload of the driver and a cold boot on a Pi 3 work; a failed
-  init returns `IOERR_OPENFAIL`, and the chip is powered off when the driver
-  unloads.
+  init returns `IOERR_OPENFAIL`.
 - `S2EVENT_CONNECT` only once the join is complete: link up, WPA keys
   installed, join-complete event (1.8).
 - Firmware commands time out after 2.5 s instead of hanging the caller, and
   the bring-up recovers from a lost answer (1.9).
 - 5 GHz channels are 20 MHz wide by default; `ENV:CAOSwifi/Width5G` = `40` or
   `80` widens them (1.10).
+- A first connection that fails is tried again (after 2 s, 5 s, then every
+  10 s); the stack's `S2_ONLINE` starts a join; scan and join take turns
+  (1.12).
+- Bluetooth keeps running on the Pi 3A+ (1.13): its power line `BT_WL_ON` also
+  feeds Bluetooth, so the driver only switches it on, never off, and resets the
+  Wi-Fi card by an SDIO CMD52 reset (as Linux does) instead of a power pulse.
 - Pi Zero W entry in the firmware table.
 
 The full history is in [CHANGELOG.txt](CHANGELOG.txt).
@@ -94,8 +101,9 @@ cd tools && python build.py                              # wifipi-stats, wifipi-
 ```
 
 `AMIGA_GCC` is the toolchain's install root (default `/d/amiga-gcc-amiga6`).
-Built this way, tag `caoswifi-1.10` gives the released binary byte for byte
-(45580 bytes, CRC32 `A65291FC`). The devicetree headers the build needs are in
+Built this way, each tag gives its released binary byte for byte:
+`caoswifi-1.13` 49204 bytes, CRC32 `C094DBF7`; `caoswifi-1.12` 49032 bytes,
+`B41DE6A3`; `caoswifi-1.10` 45580 bytes, `A65291FC`. The devicetree headers the build needs are in
 `include/`, so the `devicetree.resource` submodule does not have to be checked
 out. `CMakeLists.txt` is upstream's and is not used by this fork.
 
