@@ -22,7 +22,7 @@
 #define XSTR(s) STR(s)
 
 #define WIFIPI_VERSION  1     /* fork: deviates from upstream 0.x line */
-#define WIFIPI_REVISION 11
+#define WIFIPI_REVISION 12
 #define WIFIPI_PRIORITY -100
 
 struct WiFiUnit;
@@ -178,7 +178,30 @@ struct WiFiBase
                                                (WPA) and the join is done -
                                                whichever comes last (see
                                                ReportConnectIfReady)        */
-    struct TimerBase *  w_TimerBase;        /* published by the receiver task
+    /* 1.12: the first join after Connect() is retried like a reconnect, and
+     * an S2_ONLINE while not associated starts a join (06.12.2026). */
+    UBYTE               w_FirstJoinOut;     /* Connect()'s join awaits the
+                                               link (E_LINK up), a failure
+                                               result or its watchdog       */
+    UBYTE               w_FirstJoinTimeValid; /* w_FirstJoinClock stamped by the
+                                               receiver loop                */
+    UBYTE               w_AuthRejected;     /* E_AUTH failure seen for the
+                                               join in progress             */
+    UBYTE               w_AuthFails;        /* SAE joins refused at the
+                                               authentication since Connect()
+                                               or the last link-up          */
+    UBYTE               w_OnlineKick;       /* set by S2_ONLINE (unit task),
+                                               taken by the receiver loop   */
+    UBYTE               w_RejoinFast;       /* the armed retry is a counted
+                                               fast one (w_RejoinAttempts)  */
+    UBYTE               w_LinkSeen;         /* the link came up since
+                                               Connect(): retries are then
+                                               "reconnect", before that
+                                               "connect" (log wording only) */
+    ULONG               w_FirstJoinClock;   /* E-clock (ScanClock) when the
+                                               receiver first saw
+                                               w_FirstJoinOut               */
+    struct TimerBase *  w_TimerBase;       /* published by the receiver task
                                                so ArmRejoin (same task) can
                                                stamp w_RejoinTime at the kick
                                                itself, not a wakeup later    */

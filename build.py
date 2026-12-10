@@ -50,7 +50,7 @@ INCS = f"-I include -I {EMU68} -I {NDK}"
 
 # No git repo here, so synthesise the $VER string CMake/verstring.cmake builds.
 # Fork version line (1.x) deliberately deviates from upstream's 0.x numbering.
-VERSTRING = "$VER: CAOSwifi 1.11 (14.11.2026)"
+VERSTRING = "$VER: CAOSwifi 1.12 (06.12.2026)"
 
 # Two build variants:
 #   release (default)   -> WIFI_QUIET: D(bug(...)) logging compiled out (silent,
@@ -139,6 +139,20 @@ if "--inject-scandrop" in sys.argv:
     OUT += ".scandrop"
     VERSTRING += " TEST scandrop"
     print(f"=== + INJECT SCANDROP (final event of every 3rd scan ignored) -> '{OUT}' ===")
+# 1.12 test switches (06.12.2026), never in a shipped build:
+#   --inject-firstjoin  the first join of each Connect() uses a wrong network name
+#   --no-firstretry     a failed first join is not retried (the 1.11 behaviour)
+#   --no-onlinekick     S2_ONLINE sends no join (the 1.11 behaviour)
+#   --inject-nosetssid  the first join's E_SET_SSID result is thrown away (watchdog)
+for _flag, _def, _suf in (("--inject-firstjoin", "WIFI_INJECT_FIRSTJOIN", "injfirst"),
+                          ("--no-firstretry", "WIFI_NO_FIRSTRETRY", "noretry"),
+                          ("--no-onlinekick", "WIFI_NO_ONLINEKICK", "nokick"),
+                          ("--inject-nosetssid", "WIFI_INJECT_NOSETSSID", "nosetssid")):
+    if _flag in sys.argv:
+        CFLAGS += f" -D{_def}"
+        OUT += f".{_suf}"
+        VERSTRING += f" TEST {_suf}"
+        print(f"=== + {_def} -> '{OUT}' ===")
 if "--scan-limit-1s" in sys.argv:
     CFLAGS += " -DWIFI_SCAN_LIMIT_SECS=1"
     OUT += ".limit1"

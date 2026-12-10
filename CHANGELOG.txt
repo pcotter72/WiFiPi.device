@@ -10,6 +10,54 @@ from upstream's 0.x numbering at 1.0 to mark its added features; see
 FORK.md.  Upstream copyright is retained.
 
 
+1.12 (06.12.2026)
+  - A first connection that fails is tried again: after 2 s, 5 s, then
+    every 10 s, as long as the network is wanted.  Up to 1.11 a failed
+    first connection was never retried and nothing started it again: the
+    network stayed without an address until the driver was unloaded.  Seen
+    06.12.2026 on an A600 with a PiStorm (Emu68), OS 3.9, lwIP, after five
+    quick network restarts (1 start in 12).
+  - A network start (S2_ONLINE) while not connected starts a connection.
+    Up to 1.11 a network restart without unloading the driver did not.
+  - A first connection attempt that gets no answer within 20 s is written
+    off and tried again.
+  - A network scan and a connection attempt take turns: a scan asked for
+    while an attempt is out waits for its result (a few seconds, at most
+    about 20 s), and an attempt that is due waits for a running scan.  The
+    Wi-Fi chip refuses a scan while it joins: with a misspelled network
+    name, so the driver retrying every 10 s, about one scan in three failed
+    after 12 s (A600, 06.12.2026; CaffeineNet then asked to try again).
+    Not in CAOSwifi.mni.  Known limits: the first attempt of a network
+    start is sent at once, also while a scan runs, and a network start in
+    the instant a scan is being started can still have that one scan
+    refused (answered after 12 s, as before); so can a scan during the
+    password check of a connection, and one in the instant a program sets
+    new connection options (S2_SETOPTIONS joins at once).  A network stop
+    no longer leaves a scan waiting for the first attempt.  NOT tested: a
+    drop between the association and the password check (needs an access
+    point power cycle).
+  - A wrong WPA2 password still stops at once: measured 06.12.2026 on the
+    A600 ("wrong Wi-Fi password" about 20 s after the attempt, then no
+    further attempt for 3.5 minutes).
+  - The log shows the status and reason of a failed authentication, and
+    retries before the first link-up say "connect", not "reconnect".
+  - Tested 06.12.2026 on an A600 with a PiStorm (Emu68), OS 3.9, lwIP
+    (bsdsocket 4.115), WPA2 access point.  On an earlier build of this
+    version (before the last wording change and before the scan/join
+    turns): seven steps, including test builds that switch each part off
+    (the 05.12. failure reproduced without the fix), the retry, the
+    network-start kick, the 20 s watchdog and the wrong password.  On this
+    build (49032 bytes): a normal start with three restarts and two scans;
+    10 scans with a misspelled network name, all answered at once or after
+    a short wait (the previous build: 4 of 10 refused); a network stop
+    during scans, which answered the running scan at once ("aborted").
+    NOT tested: a real access point outage, WPA3 (SAE is not wired up),
+    CAOSwifi.mni (shares this code, not rebuilt), a network stop while a
+    scan still waits in the queue, and on this build the kick, the
+    watchdog and the wrong password again.
+  - Contains the 1.11 scan watchdog below; the two OPEN items of 1.11 are
+    not resolved by this version.
+
 1.11 (14.11.2026)
   - DRAFT, NOT RELEASED.  OPEN, found 14.11.2026 on the A600 in the one
     access point outage run on this build: (a) a scan sent after two

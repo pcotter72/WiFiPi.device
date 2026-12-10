@@ -158,6 +158,9 @@ int Connect(struct SDIO *sdio, struct WiFiNetwork *network)
     /* Save the join for the auto-rejoin and (re)arm it: a post-connect AP
      * kick (e.g. deauth reason 2 from a stale AP-side session) is then
      * retried from the receiver loop without user action. */
+    /* 1.12: all of it under Forbid - the receiver task (pri 5) may preempt
+     * a caller below it (MNI: Miami's task) and must see old or new state. */
+    Forbid();
     CopyMem(&join, &WiFiBase->w_RejoinParams, sizeof(struct ExtJoinParams));
     WiFiBase->w_RejoinValid    = 1;
     WiFiBase->w_RejoinIntent   = 1;
@@ -169,8 +172,39 @@ int Connect(struct SDIO *sdio, struct WiFiNetwork *network)
     WiFiBase->w_SupKeyed       = 0;
     WiFiBase->w_JoinDone       = 0;
     WiFiBase->w_ConnectReported = 0;
+    /* 1.12: the result of this join decides whether it is retried
+     * (packet.c, E_SET_SSID); the receiver loop times it out like a retry. */
+    WiFiBase->w_AuthRejected   = 0;
+    WiFiBase->w_AuthFails      = 0;
+    WiFiBase->w_RejoinFast     = 0;
+    WiFiBase->w_LinkSeen       = 0;
+    WiFiBase->w_FirstJoinTimeValid = 0;
+    WiFiBase->w_OnlineKick     = 0;
+    WiFiBase->w_FirstJoinOut   = 1;
+    Permit();
 
     D(bug("[WiFi.0] Connect: issuing join\n"));
+#ifdef WIFI_INJECT_FIRSTJOIN
+    /* TEST only (1.12, build.py --inject-firstjoin): the first join of each
+     * Connect() asks for a network name with '~' appended, which does not
+     * exist, so it fails as the 06.12.2026 first join did (there: refused
+     * authentication; here: not found - the same E_SET_SSID branch).  The
+     * saved join (w_RejoinParams) is the real one: a retry connects. */
+    {
+        struct ExtJoinParams bad;
+        CopyMem(&join, &bad, sizeof(struct ExtJoinParams));
+        if (ssidLen < 32)
+        {
+            bad.ej_SSID.ssid_Value[ssidLen] = '~';
+            bad.ej_SSID.ssid_Length = LE32(ssidLen + 1);
+        }
+        else
+            bad.ej_SSID.ssid_Value[31] ^= 0x01;
+        CLOG(WiFiBase, "TEST: first join sent with a wrong network name.");
+        PacketSetVar(sdio, "join", &bad, sizeof(struct ExtJoinParams));
+        return 1;
+    }
+#endif
     PacketSetVar(sdio, "join", &join, sizeof(struct ExtJoinParams));
 
     return 1;

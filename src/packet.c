@@ -316,6 +316,24 @@ static CONST_STRPTR setssid_status_str(ULONG s)
     }
 }
 
+/* BWFM_E_STATUS_* name (include/bwfmreg.h 736-751), for log lines that give
+ * the raw status (1.12: E_AUTH, so a refusal can be told from a timeout). */
+static CONST_STRPTR event_status_name(ULONG s)
+{
+    switch (s)
+    {
+        case 0:  return (CONST_STRPTR)"SUCCESS";
+        case 1:  return (CONST_STRPTR)"FAIL";
+        case 2:  return (CONST_STRPTR)"TIMEOUT";
+        case 3:  return (CONST_STRPTR)"NO_NETWORKS";
+        case 4:  return (CONST_STRPTR)"ABORT";
+        case 5:  return (CONST_STRPTR)"NO_ACK";
+        case 6:  return (CONST_STRPTR)"UNSOLICITED";
+        case 7:  return (CONST_STRPTR)"ATTEMPT";
+        default: return (CONST_STRPTR)"other";
+    }
+}
+
 /* Firmware WPA-supplicant state (BRCMF_E_PSK_SUP status) -> plain text.
  * KEYED (6) = the 4-way handshake completed (password accepted); TIMEOUT (7)
  * almost always means the Wi-Fi password is wrong. */
@@ -909,7 +927,52 @@ static void ReportConnectIfReady(struct WiFiBase *base, struct WiFiUnit *unit)
 /* Persistent phase: schedule the next join after a growing pause, for as
  * long as the interface is wanted online.  Returns 1 while recovery is
  * scheduled (callers then keep the drop from the stack), 0 when not. */
+static int RejoinBackoffAs(struct WiFiBase *base, CONST_STRPTR what);
+
 static int RejoinBackoff(struct WiFiBase *base)
+{
+    return RejoinBackoffAs(base, (CONST_STRPTR)"reconnect");
+}
+
+/* 1.12: one of our joins failed (E_SET_SSID status != 0): the first join
+ * after Connect() as well as a retry.  Up to 1.11 a failed FIRST join was
+ * never retried, and nothing restarted it later (S2_ONLINE does not join):
+ * measured 06.12.2026 on an A600 with a PiStorm (Emu68), OS 3.9, after five
+ * quick network restarts: three E_AUTH failures, E_SET_SSID status 1, no
+ * further attempt, no network until the driver was reloaded.  It now goes
+ * into the growing pause like a reconnect.  A wrong WPA2 password still
+ * stops at once (reason 15 / supplicant timeout set w_RejoinBlocked; the
+ * 802.11 authentication of WPA2-PSK is Open System and carries no key).
+ * SAE (WPA3) is different: its authentication exchange IS the password
+ * check, so an SAE join refused at the authentication counts against
+ * WIFI_REJOIN_MAX.  NOT measured: how the firmware reports a failed SAE
+ * exchange (SAE is not wired up in this driver, wifipi.h NC_KEYMGMT_SAE). */
+static void FirstJoinEnd(struct WiFiBase *base)
+{
+    base->w_FirstJoinOut = 0;
+    base->w_FirstJoinTimeValid = 0;
+}
+
+static int RetryFailedJoin(struct WiFiBase *base, CONST_STRPTR what)
+{
+    if (base->w_NetworkConfig.nc_KeyMgmt == NC_KEYMGMT_SAE && base->w_AuthRejected &&
+        base->w_RejoinIntent && base->w_RejoinValid && !base->w_RejoinBlocked)
+    {
+        base->w_AuthRejected = 0;
+        if (base->w_AuthFails < 255)
+            base->w_AuthFails++;
+        if (base->w_AuthFails >= WIFI_REJOIN_MAX)
+        {
+            base->w_RejoinBlocked = 1;
+            CLOG(base, "Giving up after %ld refused attempts - the WPA3 password "
+                       "may be wrong.", (ULONG)WIFI_REJOIN_MAX);
+            return 0;
+        }
+    }
+    return RejoinBackoffAs(base, what);
+}
+
+static int RejoinBackoffAs(struct WiFiBase *base, CONST_STRPTR what)
 {
     ULONG secs;
 
@@ -917,6 +980,11 @@ static int RejoinBackoff(struct WiFiBase *base)
         return 0;
     if (base->w_RejoinPending)
         return 1;
+    /* 1.12 (wording): no link since Connect() = still the first connection.
+     * The A600 test of 06.12.2026 logged "Still trying to reconnect (2)"
+     * for a first connection that had never come up. */
+    if (!base->w_LinkSeen)
+        what = (CONST_STRPTR)"connect";
 
     if (base->w_RejoinMisses < 255)
         base->w_RejoinMisses++;
@@ -924,11 +992,12 @@ static int RejoinBackoff(struct WiFiBase *base)
            base->w_RejoinMisses == 2 ? WIFI_REJOIN_PAUSE2_SECS :
                                        WIFI_REJOIN_PAUSE_SECS;
     ScheduleRejoin(base, secs);
+    base->w_RejoinFast = 0;
 
     /* First few, then about once a minute, so the log ring keeps history. */
     if (base->w_RejoinMisses <= 3 || base->w_RejoinMisses % 6 == 0)
-        CLOG(base, "Still trying to reconnect (%ld) - next attempt in %ld s.",
-             (ULONG)base->w_RejoinMisses, secs);
+        CLOG(base, "Still trying to %s (%ld) - next attempt in %ld s.",
+             (ULONG)what, (ULONG)base->w_RejoinMisses, secs);
     return 1;
 }
 
@@ -950,12 +1019,15 @@ static int ArmRejoin(struct WiFiBase *base)
     if (base->w_RejoinPending)
         return 1;
 
-    /* Fast retries only before the persistent phase has begun: once it runs
-     * (w_RejoinMisses > 0) the retry fire no longer counts attempts, so a
-     * kick loop there must not fall back to uncounted 1-second retries. */
-    if (base->w_RejoinMisses == 0 && base->w_RejoinAttempts < WIFI_REJOIN_MAX)
+    /* Fast retries are counted at their fire (1.12: w_RejoinFast marks them;
+     * up to 1.11 the fire counted only while w_RejoinMisses was 0, so they
+     * were allowed only before the pause phase).  A failed first join now
+     * enters the pause phase; the join that then associates still gets its
+     * counted fast retries after a kick before the handshake. */
+    if (base->w_RejoinAttempts < WIFI_REJOIN_MAX)
     {
         ScheduleRejoin(base, WIFI_REJOIN_DELAY_SECS);
+        base->w_RejoinFast = 1;
         return 1;
     }
     /* Fast retries spent, but the password has worked: keep trying slower. */
@@ -972,6 +1044,13 @@ static int ArmRejoin(struct WiFiBase *base)
             CLOG(base, "Not reconnecting automatically (%ld attempts "
                        "failed).", (ULONG)WIFI_REJOIN_MAX);
     }
+    /* NOTE (review 06.12.2026, kept as in 1.10 on purpose): this "give-up"
+     * does not stick.  The retry still in flight is later written off by its
+     * E_SET_SSID failure or the 20 s watchdog, and RejoinBackoff goes on
+     * joining every 10 s.  That keeps a network that refuses us for a while
+     * (right after quick restarts) reachable without a user action; a wrong
+     * password that the firmware names (reason 15, supplicant timeout) still
+     * stops at once (w_RejoinBlocked). */
     return 0;
 }
 
@@ -1079,7 +1158,8 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
             {
                 CLOG(base, "FAILED: the access point refused to let us join (%s).",
                      (ULONG)reason_str(pe->e_Reason));
-                if (!base->w_RejoinInFlight)    /* retry: SET_SSID/watchdog follow */
+                /* retry or (1.12) first join: SET_SSID/watchdog follow */
+                if (!base->w_RejoinInFlight && !base->w_FirstJoinOut)
                     ReportEvents(unit, S2EVENT_ERROR);
             }
             D(bug("[WiFi] E_ASSOC\n"));
@@ -1102,9 +1182,18 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
                 CLOG(base, "Access point accepted us (authenticated).");
             else
             {
-                CLOG(base, "FAILED: the access point rejected authentication (%s).",
-                     (ULONG)reason_str(pe->e_Reason));
-                if (!base->w_RejoinInFlight)    /* retry: SET_SSID/watchdog follow */
+                /* 1.12: status and reason as numbers too - up to 1.11 a
+                 * timeout read like a refusal ("rejected ... no reason"). */
+                /* Longest: 20 + 2 + 1 + 11 + 9 + 2 + 2 + 45 + 2 = 94 < 100. */
+                CLOG(base, "FAILED: auth status %ld %s, reason %ld (%s).",
+                     (ULONG)pe->e_Status, (ULONG)event_status_name(pe->e_Status),
+                     (ULONG)pe->e_Reason, (ULONG)reason_str(pe->e_Reason));
+                if (pe->e_Status == 1)          /* FAIL: refused, not a timeout */
+                    base->w_AuthRejected = 1;
+                /* Our join (first or retry) still awaits its E_SET_SSID result
+                 * or the watchdog: that decides retry or ERROR (1.12: the first
+                 * join too - Miami gives up an interface on ERROR). */
+                if (!base->w_RejoinInFlight && !base->w_FirstJoinOut)
                     ReportEvents(unit, S2EVENT_ERROR);
             }
             D(bug("[WiFi] E_AUTH "));
@@ -1118,10 +1207,23 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
             break;
 
         case BRCMF_E_SET_SSID:
+#ifdef WIFI_INJECT_NOSETSSID
+            /* TEST only (1.12, build.py --inject-nosetssid): the result of the
+             * first join is thrown away while it is outstanding, so the first
+             * join's watchdog has to write it off. */
+            if (base->w_FirstJoinOut)
+            {
+                CLOG(base, "TEST: join result (status %ld) dropped.", (ULONG)pe->e_Status);
+                break;
+            }
+#endif
             /* Result of our join request.  Success means auth/assoc follow;
              * NO_NETWORKS (3) is the clean "AP off / out of range" signal. */
             if (pe->e_Status == 0)
             {
+                /* 1.12: w_FirstJoinOut stays set until E_LINK up - the result
+                 * can come before the link (ReportConnectIfReady's note), and
+                 * a restart in that gap must not send a second join. */
                 CLOG(base, "Network found - connecting...");
                 base->w_JoinDone = 1;
                 ReportConnectIfReady(base, unit);
@@ -1130,19 +1232,50 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
             {
                 /* Our retry found no network (AP rebooting / switched off)
                  * or could not start: not a password problem, keep trying. */
+                int notBlocked = !base->w_RejoinBlocked;
                 base->w_RejoinInFlight = 0;
-                if (!RejoinBackoff(base))
+                FirstJoinEnd(base);
+                /* 1.12: no ERROR when the network was stopped or a wrong
+                 * password had already been reported.  The intent is read
+                 * after RetryFailedJoin: S2_OFFLINE (unit task, higher
+                 * priority) may have run during the log line. */
+                if (!RetryFailedJoin(base, (CONST_STRPTR)"reconnect") &&
+                    base->w_RejoinIntent && notBlocked)
                     ReportEvents(unit, S2EVENT_ERROR);
             }
             else
             {
+                int first = base->w_FirstJoinOut;
+                int notBlocked = !base->w_RejoinBlocked;
+                FirstJoinEnd(base);
+#ifdef WIFI_NO_FIRSTRETRY
+                first = 0;      /* TEST only: the 1.11 behaviour (no retry) */
+#endif
                 if (pe->e_Status == 3)
                     CLOG(base, "FAILED: network not found - it may be turned off, "
                                "out of range, or the name is misspelled.");
                 else
                     CLOG(base, "FAILED to start the connection: %s.",
                          (ULONG)setssid_status_str(pe->e_Status));
-                ReportEvents(unit, S2EVENT_ERROR);
+                /* 1.12: the first join is retried too (also "not found": an
+                 * access point that is off at boot, or a misspelled name -
+                 * then one join scan every 10 s until the network is stopped,
+                 * as a reconnect does).  No ERROR when the network was stopped
+                 * meanwhile (S2_OFFLINE cleared the intent).  A result with no
+                 * join of ours outstanding keeps the 1.11 behaviour. */
+                if (!first)
+                {
+                    /* not ours (no join of ours outstanding): 1.11 reported
+                     * ERROR; 1.12 not while a retry is due, nor after a stop
+                     * or a wrong-password stop.  !w_RejoinValid = a join made by someone
+                     * else (S2_SETOPTIONS): ERROR as before. */
+                    if (!base->w_RejoinPending &&
+                        (!base->w_RejoinValid || (base->w_RejoinIntent && notBlocked)))
+                        ReportEvents(unit, S2EVENT_ERROR);
+                }
+                else if (!RetryFailedJoin(base, (CONST_STRPTR)"connect") &&
+                         base->w_RejoinIntent && notBlocked)
+                    ReportEvents(unit, S2EVENT_ERROR);
             }
             break;
 
@@ -1263,6 +1396,9 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
                  * refills the retry budget (WPA waits for PSK_SUP KEYED). */
                 base->w_RejoinPending = 0;
                 base->w_RejoinTimeValid = 0;
+                base->w_AuthFails = 0;          /* 1.12: associated = authenticated */
+                base->w_LinkSeen = 1;           /* 1.12: later retries are reconnects */
+                FirstJoinEnd(base);             /* 1.12: our join got the link */
                 if (base->w_NetworkConfig.nc_KeyMgmt != NC_KEYMGMT_WPA_PSK)
                 {
                     base->w_RejoinAttempts = 0;
@@ -1780,7 +1916,90 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
          * S_LOCK-free path the escan trigger uses.  The idle tick
          * (PACKET_WAIT_DELAY_IDLE, VBLANK) is the longest wait, so the
          * deadline is polled every few tens of ms while a retry is pending. */
-        if (WiFiBase->w_RejoinPending)
+
+        /* 1.12: S2_ONLINE (unit task) asks for a join.  Taken here because
+         * only this loop may schedule one.  It joins only when nothing else
+         * will: a join is configured and wanted, no wrong password, no first
+         * join or retry outstanding, and the link is not up.  Up to 1.11 an
+         * S2_ONLINE (e.g. lwIP's AddNetInterface after a NetShutdown, the
+         * driver still loaded) only re-armed the intent and sent no join, so
+         * after a failed join the network stayed down until a reload. */
+        if (WiFiBase->w_OnlineKick)     /* read without Forbid: a 0 is never lost */
+        {
+            int kicked = 0;
+            /* Check and schedule under Forbid: the unit task (pri 10, above
+             * this loop's 5) may run S2_OFFLINE in between otherwise. */
+            Forbid();
+            WiFiBase->w_OnlineKick = 0;
+            if (WiFiBase->w_RejoinValid && WiFiBase->w_RejoinIntent &&
+                !WiFiBase->w_RejoinBlocked)
+            {
+                /* A join still under way (first join, retry in flight or
+                 * due) is left to finish: its failure is retried anyway. */
+                if (!WiFiBase->w_FirstJoinOut && !WiFiBase->w_RejoinPending &&
+                    !WiFiBase->w_RejoinInFlight && WiFiBase->w_Unit &&
+                    !(WiFiBase->w_Unit->wu_Flags & IFF_CONNECTED))
+                {
+                    WiFiBase->w_RejoinAttempts = 0;
+                    WiFiBase->w_RejoinMisses = 0;
+                    ScheduleRejoin(WiFiBase, WIFI_REJOIN_DELAY_SECS);
+                    WiFiBase->w_RejoinFast = 0;   /* a new start, not a retry
+                                                     after a drop: the 3 fast
+                                                     retries stay for a kick */
+                    kicked = 1;
+                }
+            }
+            Permit();
+            if (kicked)
+                CLOG(WiFiBase, "Network started while not connected - connecting again.");
+        }
+
+        /* 1.12: the first join after Connect() gets the retry's watchdog: no
+         * link within WIFI_REJOIN_WATCHDOG_SECS of the moment this loop first
+         * saw the join outstanding -> written off, retried.  The E-clock, not
+         * the system time, for the reason given at ScanClock. */
+        static UBYTE fjPass;
+        /* Stamp at once, then read the clock every 8th pass only: ReadEClock
+         * reads the CIAs, a slow bus access on a PiStorm (as the scan
+         * watchdog below). */
+        if (WiFiBase->w_FirstJoinOut &&
+            (!WiFiBase->w_FirstJoinTimeValid || (++fjPass & 7) == 0))
+        {
+            ULONG freq, clk = ScanClock(WiFiBase, &freq);
+            if (freq == 0)
+                ;                               /* no timer yet: next pass */
+            else if (!WiFiBase->w_FirstJoinTimeValid)
+            {
+                WiFiBase->w_FirstJoinClock = clk;
+                WiFiBase->w_FirstJoinTimeValid = 1;
+            }
+            else if (ScanElapsedSecs(clk, WiFiBase->w_FirstJoinClock, freq) >=
+                     WIFI_REJOIN_WATCHDOG_SECS)
+            {
+                FirstJoinEnd(WiFiBase);
+                if (WiFiBase->w_RejoinIntent && !WiFiBase->w_RejoinBlocked)
+                {
+                    /* (stopped meanwhile or wrong password: end it silently) */
+                    int r;
+                    CLOG(WiFiBase, "No answer to the connection attempt.");
+                    r = RetryFailedJoin(WiFiBase, (CONST_STRPTR)"connect");
+                    /* intent read again: S2_OFFLINE may have run meanwhile */
+                    if (!r && WiFiBase->w_RejoinIntent && WiFiBase->w_Unit)
+                        ReportEvents(WiFiBase->w_Unit, S2EVENT_ERROR);
+                }
+            }
+        }
+
+        if (WiFiBase->w_RejoinPending &&
+            (WiFiBase->w_RejoinBlocked || !WiFiBase->w_RejoinIntent))
+        {
+            /* 1.12: a wrong-password stop, or a network stop, that came after
+             * the retry was scheduled cancels it (up to 1.11 one more join
+             * could go out). */
+            WiFiBase->w_RejoinPending = 0;
+            WiFiBase->w_RejoinTimeValid = 0;
+        }
+        else if (WiFiBase->w_RejoinPending)
         {
             struct timeval now;
             GetSysTime(&now);
@@ -1791,6 +2010,28 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                 WiFiBase->w_RejoinTime.tv_secs += WiFiBase->w_RejoinDelay;
                 WiFiBase->w_RejoinTimeValid = 1;
             }
+#ifndef WIFI_MNI
+            /* 1.12: a join and a scan take turns.  A join sent while a scan
+             * runs disturbs it, and a scan sent while a join is out is refused
+             * by the firmware ("status -16"; A600, 06.12.2026: with a
+             * misspelled network name about one scan in three failed).  So a
+             * due join waits for the scan in flight - at most its 12 s limit -
+             * and the queued-scan start below waits for a join that is out.
+             * Neither waits for the other in the same state: no deadlock. */
+            else if (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_ScanRequest != NULL &&
+                     WiFiBase->w_Unit->wu_ScanTimed &&  /* only a scan with a watchdog: the wait stays bounded */
+                     (now.tv_secs > WiFiBase->w_RejoinTime.tv_secs ||
+                      (now.tv_secs == WiFiBase->w_RejoinTime.tv_secs &&
+                       now.tv_micro >= WiFiBase->w_RejoinTime.tv_micro)))
+            {   /* due, but a scan is running: next pass */
+                static ULONG waitedScan;
+                if (waitedScan != WiFiBase->w_Unit->wu_ScanSerial)
+                {
+                    waitedScan = WiFiBase->w_Unit->wu_ScanSerial;
+                    CLOG(WiFiBase, "Connection attempt waits for scan %ld.", waitedScan);
+                }
+            }
+#endif
             else if (now.tv_secs > WiFiBase->w_RejoinTime.tv_secs ||
                      (now.tv_secs == WiFiBase->w_RejoinTime.tv_secs &&
                       now.tv_micro >= WiFiBase->w_RejoinTime.tv_micro))
@@ -1807,7 +2048,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                             (LONG)WiFiBase->w_RejoinTime.tv_micro) / 100000;
                 WiFiBase->w_RejoinPending = 0;
                 WiFiBase->w_RejoinTimeValid = 0;
-                if (WiFiBase->w_RejoinMisses == 0)
+                if (WiFiBase->w_RejoinFast)    /* 1.12: was w_RejoinMisses == 0 */
                 {
                     /* Fast phase (the persistent phase logs when it arms). */
                     WiFiBase->w_RejoinAttempts++;
@@ -1818,9 +2059,14 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                 }
                 WiFiBase->w_RejoinInFlight = 1;
                 WiFiBase->w_RejoinFiredAt = now;
-                /* 1.11, for the log: does a join end a running scan in the firmware? */
+                WiFiBase->w_AuthRejected = 0;   /* 1.12: per join */
+                FirstJoinEnd(WiFiBase);         /* 1.12: the retry replaces it */
+                /* 1.11, for the log: does a join end a running scan in the firmware?
+                 * 1.12: should no longer happen in this build (the join waits
+                 * above); if it does, it points to a bug.  (The MNI build has
+                 * no wait.) */
                 if (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_ScanRequest != NULL)
-                    CLOG(WiFiBase, "Reconnect attempt sent while scan %ld is running.",
+                    CLOG(WiFiBase, "Connection attempt sent while scan %ld is running.",
                          WiFiBase->w_Unit->wu_ScanSerial);
                 PacketSetVarAsync(sdio, "join", &WiFiBase->w_RejoinParams,
                                   sizeof(struct ExtJoinParams));
@@ -1836,8 +2082,15 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                 WIFI_REJOIN_WATCHDOG_SECS)
             {
                 WiFiBase->w_RejoinInFlight = 0;
-                CLOG(WiFiBase, "No answer to the reconnect attempt.");
-                RejoinBackoff(WiFiBase);
+                if (WiFiBase->w_RejoinIntent &&
+                    !WiFiBase->w_RejoinBlocked) /* 1.12: else end it silently */
+                {
+                    if (WiFiBase->w_LinkSeen)
+                        CLOG(WiFiBase, "No answer to the reconnect attempt.");
+                    else
+                        CLOG(WiFiBase, "No answer to the connection attempt.");
+                    RetryFailedJoin(WiFiBase, (CONST_STRPTR)"reconnect");   /* 1.12: SAE count */
+                }
             }
         }
 
@@ -2041,15 +2294,40 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
              * look at the queue before that is only there to keep the semaphore
              * out of every idle pass; a request that arrives just after it is
              * found on the next pass. */
-            if (su->wu_ScanRequest == NULL && !su->wu_ScanDraining &&
+            /* 1.12: ... and not while one of our joins is out (the retry's or
+             * Connect()'s first one): the firmware refuses a scan then (status
+             * -16).  The wait is bounded: both flags end at the join's result or
+             * at their 20 s watchdogs (above), and the scan's own 12 s limit
+             * starts only when it is taken (StartNetworkScan). */
+            /* A retry that is PENDING means the join before it has ended (with
+             * WPA w_RejoinInFlight is cleared only by KEYED, so a drop after the
+             * association but before the keys leaves it set while the next
+             * retry is scheduled, and its watchdog does not run while one is:
+             * agy + code-10, 06.12.2026).  The firmware does not join during the
+             * pause, so the scan may run; the due join then waits for it. */
+            static UBYTE scanWaitLogged;
+            BOOL joinOut = (WiFiBase->w_RejoinInFlight && !WiFiBase->w_RejoinPending) ||
+                           WiFiBase->w_FirstJoinOut;
+            if (su->wu_ScanQueue->mp_MsgList.lh_TailPred == (struct Node *)&su->wu_ScanQueue->mp_MsgList)
+                scanWaitLogged = 0;     /* queue empty (also after a flush): the next wait is logged */
+            if (su->wu_ScanRequest == NULL && !su->wu_ScanDraining && joinOut && !scanWaitLogged &&
+                su->wu_ScanQueue->mp_MsgList.lh_TailPred != (struct Node *)&su->wu_ScanQueue->mp_MsgList)
+            {
+                scanWaitLogged = 1;
+                CLOG(WiFiBase, "Scan waits for the connection attempt.");
+            }
+            if (su->wu_ScanRequest == NULL && !su->wu_ScanDraining && !joinOut &&
                 su->wu_ScanQueue->mp_MsgList.lh_TailPred != (struct Node *)&su->wu_ScanQueue->mp_MsgList)
             {
                 ObtainSemaphore(&su->wu_ScanSem);
-                if (su->wu_ScanRequest == NULL && !su->wu_ScanDraining)
+                if (su->wu_ScanRequest == NULL && !su->wu_ScanDraining &&
+                    !((WiFiBase->w_RejoinInFlight && !WiFiBase->w_RejoinPending) ||
+                      WiFiBase->w_FirstJoinOut))
                 {
                     struct IOSana2Req *io = (struct IOSana2Req *)GetMsg(su->wu_ScanQueue);
                     if (io)
                     {
+                        scanWaitLogged = 0;
                         StartNetworkScan(io);
                     }
                 }
@@ -3900,8 +4178,10 @@ void StartNetworkScan(struct IOSana2Req *io)
 
     unit->wu_ScanRequest = io;
 
-    if (base->w_RejoinInFlight)
-        CLOG(base, "Scan %ld started while a reconnect attempt is in flight.", unit->wu_ScanSerial);
+    /* 1.12: should no longer happen (the receiver loop does not start a
+     * scan while a join is out); if it does, it points to a bug. */
+    if (base->w_RejoinInFlight || base->w_FirstJoinOut)
+        CLOG(base, "Scan %ld started while a connection attempt is in flight.", unit->wu_ScanSerial);
 
     PacketCmdIntAsync(sdio, BRCMF_C_SET_PASSIVE_SCAN, 0);
     PacketSetVarAsync(sdio, "escan", data, sizeof(params));

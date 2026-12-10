@@ -1637,6 +1637,11 @@ static int Do_S2_OFFLINE(struct IOSana2Req *io)
     WiFiBase->w_RejoinPending = 0;
     WiFiBase->w_RejoinInFlight = 0;
     WiFiBase->w_RejoinMisses = 0;
+    /* 1.12: the first join is no longer awaited either - a scan held back
+     * while a join is out (packet.c) must not wait for its 20 s watchdog
+     * after a network stop ("stop the network and scan again"). */
+    WiFiBase->w_FirstJoinOut = 0;
+    WiFiBase->w_FirstJoinTimeValid = 0;
 
     /* Flush network scan requests: the scan in flight and the scan queue */
     FlushScans(unit);
@@ -1787,6 +1792,15 @@ void HandleRequest(struct IOSana2Req *io)
             
             case S2_ONLINE:
                 complete = Do_S2_ONLINE(io);
+                /* 1.12: the receiver loop joins if the unit is not associated
+                 * and no join is under way (packet.c).  Only for the command
+                 * itself: S2_CONFIGINTERFACE's own Do_S2_ONLINE follows
+                 * Connect(), whose join is outstanding. */
+#ifndef WIFI_NO_ONLINEKICK      /* TEST only: the 1.11 behaviour (no join) */
+                Forbid();       /* after Do_S2_ONLINE's intent store, never before */
+                WiFiBase->w_OnlineKick = 1;
+                Permit();
+#endif
                 break;
 
             case S2_OFFLINE:
