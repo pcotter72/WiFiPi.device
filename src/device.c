@@ -205,7 +205,11 @@ static BPTR WiFi_Expunge(REGARG(struct WiFiBase * WiFiBase, "a6"))
          * different from cold boot.  Off here, the chip stays unpowered until
          * the next WiFi_Init switches it on.  Needs only the mailbox; both
          * tasks are stopped, so nothing talks to the chip any more. */
+#ifndef WIFI_KEEP_WLON     /* off since 1.13 (default WIFI_KEEP_WLON): the line also powers Bluetooth on the 3A+ */
         if (WiFiBase->w_Request && WiFiBase->w_MailBox)
+#else
+        if (0)
+#endif
         {
             set_extgpio_state(1, 0, WiFiBase);
             TRACE(WiFiBase, "expunge: wl_on off, now %ld", get_extgpio_state(1, WiFiBase));

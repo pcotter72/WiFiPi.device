@@ -22,7 +22,7 @@
 #define XSTR(s) STR(s)
 
 #define WIFIPI_VERSION  1     /* fork: deviates from upstream 0.x line */
-#define WIFIPI_REVISION 12
+#define WIFIPI_REVISION 13
 #define WIFIPI_PRIORITY -100
 
 struct WiFiUnit;

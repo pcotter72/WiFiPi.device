@@ -937,6 +937,48 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
         rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL0),
         rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1)));
 
+#ifdef WIFI_SDIO_RESET
+    /* 1.13 (10.12.2026), default (build.py; --no-sdio-reset leaves it out for
+     * tests): reset the SDIO side of a card
+     * that may still run from an earlier session, as Linux does before every
+     * card detection (drivers/mmc/core/core.c mmc_rescan_try_freq(): "sdio_reset
+     * sends CMD52 to reset card.  Since we do not know if the card is being
+     * re-initialized, just send it."; sdio_ops.c sdio_reset(): CMD52 read of
+     * CCCR 0x06 (SDIO_CCCR_ABORT), set bit 0x08 (RES), CMD52 write; a failed
+     * read writes 0x08 alone; the result is ignored).  Needed when WL_ON is
+     * left on (WIFI_KEEP_WLON): A500/Pi 4, 10.12.2026, a reload without it got
+     * no answer to CMD5 (100 tries).  On a freshly powered card the commands
+     * may time out: the CMD line is reset and the error bits cleared, as the
+     * CMD8 path below does. */
+    {
+        UBYTE abort = 0x08;
+        ULONG rd_res = 0, rd_ok, wr_ok;
+
+        cmd(IO_RW_DIRECT, (0x06 << 9), 500000, sdio);              /* read, function 0, CCCR 0x06 */
+        rd_ok = SUCCESS(sdio);
+        rd_res = sdio->s_Res0;
+        /* R5 flags (bits 8-15): ERROR 0x800, FUNCTION_NUMBER 0x200, OUT_OF_RANGE 0x100 -> treat as a failed read */
+        if (rd_ok && (rd_res & 0xb00) == 0)
+            abort = (UBYTE)((rd_res & 0xff) | 0x08);
+        if (FAIL(sdio))
+        {
+            reset_cmd(sdio);
+            if (sdio->s_LastError)
+                wr32(sdio->s_SDIO, EMMC_INTERRUPT, sdio->s_LastError);
+        }
+        cmd(IO_RW_DIRECT, 0x80000000 | (0x06 << 9) | abort, 500000, sdio);   /* write, function 0, CCCR 0x06 */
+        wr_ok = SUCCESS(sdio);
+        if (FAIL(sdio))
+        {
+            reset_cmd(sdio);
+            if (sdio->s_LastError)
+                wr32(sdio->s_SDIO, EMMC_INTERRUPT, sdio->s_LastError);
+        }
+        TRACE(WiFiBase, "sdio reset: read ok %ld res %lx, write %lx ok %ld", rd_ok, rd_res, (ULONG)abort, wr_ok);
+        (void)rd_res; (void)wr_ok;
+    }
+#endif
+
     // Send CMD0 to the card (reset to idle state)
     cmd(GO_IDLE_STATE, 0, 500000, sdio);
     if(FAIL(sdio))

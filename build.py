@@ -50,7 +50,7 @@ INCS = f"-I include -I {EMU68} -I {NDK}"
 
 # No git repo here, so synthesise the $VER string CMake/verstring.cmake builds.
 # Fork version line (1.x) deliberately deviates from upstream's 0.x numbering.
-VERSTRING = "$VER: CAOSwifi 1.12 (06.12.2026)"
+VERSTRING = "$VER: CAOSwifi 1.13 (10.12.2026)"
 
 # Two build variants:
 #   release (default)   -> WIFI_QUIET: D(bug(...)) logging compiled out (silent,
@@ -144,6 +144,26 @@ if "--inject-scandrop" in sys.argv:
 #   --no-firstretry     a failed first join is not retried (the 1.11 behaviour)
 #   --no-onlinekick     S2_ONLINE sends no join (the 1.11 behaviour)
 #   --inject-nosetssid  the first join's E_SET_SSID result is thrown away (watchdog)
+# 1.13 (10.12.2026, BoingTooth/Pi 3A+): every build defines WIFI_KEEP_WLON (WL_ON raised
+# only when low, never pulsed at init, not switched off at unload: on the 3A+ the line also
+# powers Bluetooth) and WIFI_SDIO_RESET (CMD52 RES, CCCR 0x06 bit 3, before CMD0, as Linux
+# sdio_reset(): with the line kept on, a reload needs it).  Tested 10.12.2026 as the TEST
+# build F0576AED (A500/Pi 4 reloads, cold + warm; A2000/Pi 3A+ with BoingTooth running).
+# Test switches that build the 1.12 behaviour back:
+#   --pulse-wlon        WL_ON pulsed at init and switched off at unload (the 1.12 behaviour)
+#   --no-sdio-reset     no CMD52 RES before CMD0
+if "--pulse-wlon" in sys.argv:
+    OUT += ".pulsewlon"
+    VERSTRING += " TEST pulsewlon"
+    print(f"=== + PULSE WL_ON (1.12 behaviour) -> '{OUT}' ===")
+else:
+    CFLAGS += " -DWIFI_KEEP_WLON"
+if "--no-sdio-reset" in sys.argv:
+    OUT += ".nosdioreset"
+    VERSTRING += " TEST nosdioreset"
+    print(f"=== + NO SDIO RESET -> '{OUT}' ===")
+else:
+    CFLAGS += " -DWIFI_SDIO_RESET"
 for _flag, _def, _suf in (("--inject-firstjoin", "WIFI_INJECT_FIRSTJOIN", "injfirst"),
                           ("--no-firstretry", "WIFI_NO_FIRSTRETRY", "noretry"),
                           ("--no-onlinekick", "WIFI_NO_ONLINEKICK", "nokick"),

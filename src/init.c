@@ -1060,7 +1060,27 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
         D(bug("[WiFi] Clock speed: %ld MHz\n", clk / 1000000));
         WiFiBase->w_SDIOClock = clk;
 
+#if defined(WIFI_KEEP_WLON)
+        /* 1.13 (10.12.2026, BoingTooth report), default (build.py; --pulse-wlon
+         * builds the old pulse for tests): on the Raspberry Pi 3A+ expander
+         * line 1 powers Bluetooth too, and the off/on pulse below restarts the
+         * Bluetooth controller into a state where it answers every HCI reset
+         * with Hardware Error (A2000/Pi 3A+, BoingTooth 1.0 and 2.0, 10.12.2026:
+         * Bluetooth died about 1 s after every 1.12 load).  The line is raised
+         * only when it is low and never pulsed; the chip is then NOT reset by
+         * power on a driver reload (see the expunge in device.c): the SDIO
+         * reset in sdio_init() (WIFI_SDIO_RESET) resets the Wi-Fi side. */
+        {
+            ULONG wl_before = get_extgpio_state(1, WiFiBase);
+            if (wl_before == 0)
+                set_extgpio_state(1, 1, WiFiBase);
 #ifdef WIFI_TRACE
+            TRACE(WiFiBase, "wl_on keep: before %ld, after %ld",
+                  wl_before, get_extgpio_state(1, WiFiBase));
+#endif
+            D(bug("[WiFi] WL_ON was %ld, left on\n", wl_before));
+        }
+#elif defined(WIFI_TRACE)
         {
             /* WL_ON power-cycle diagnostics: line state before, the mailbox
              * acknowledge word (0x80000000 = success) and duration of each

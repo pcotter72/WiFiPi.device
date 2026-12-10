@@ -10,6 +10,30 @@ from upstream's 0.x numbering at 1.0 to mark its added features; see
 FORK.md.  Upstream copyright is retained.
 
 
+1.13 (10.12.2026)
+  - Bluetooth keeps working on the Raspberry Pi 3A+.  On that board one
+    power line (BT_WL_ON, expander GPIO 1) feeds both Wi-Fi and Bluetooth.
+    Up to 1.12 the driver switched it off and on when it started and off
+    when it was unloaded, which restarted the Bluetooth chip under a
+    running Bluetooth stack: BoingTooth then got "Hardware Error 0x00" and
+    gave up (reported by the BoingTooth author).  The line is now switched
+    on only when it is off, and left on when the driver is unloaded.
+  - Because the chip is no longer reset by power on a reload, the driver
+    sends the SDIO reset Linux uses (CMD52: RES bit 0x08 into CCCR 0x06)
+    before CMD0.  It resets only the Wi-Fi side.  Without it a second start
+    of the driver got no answer to CMD5 (A500, Pi 4, 3 of 3).
+  - Tested 10.12.2026 as a TEST build with the same code (49232 bytes,
+    F0576AED; 1.13 differs only in the version string and revision), on
+    Amigas with a PiStorm (Emu68), CaffeineOS, lwIP:
+      A500, Pi 4: 9 of 9 driver reloads, a cold boot and a warm reset.
+      A2000, Pi 3A+, BoingTooth 1.0 and 2.0 running: the driver unloaded
+      and loaded 3 to 4 times per run; Bluetooth stayed "working", 0 chip resets, no
+      hardware errors; with a Bluetooth speaker playing music it stayed
+      connected; music and netio load at the same time worked.
+      Control in every run: loading 1.12 killed Bluetooth within ~1 s.
+  - build.py: both changes are the default; --pulse-wlon and
+    --no-sdio-reset build the 1.12 behaviour for tests.
+
 1.12 (06.12.2026)
   - A first connection that fails is tried again: after 2 s, 5 s, then
     every 10 s, as long as the network is wanted.  Up to 1.11 a failed
