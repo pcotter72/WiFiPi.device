@@ -31,6 +31,16 @@ FORK.md.  Upstream copyright is retained.
       hardware errors; with a Bluetooth speaker playing music it stayed
       connected; music and netio load at the same time worked.
       Control in every run: loading 1.12 killed Bluetooth within ~1 s.
+    Emu68 kernels: A500 b10239e; A2000 with BoingTooth 1.0 b10239e plus
+    gic400.library 1.11 (f609b5d); A2000 with BoingTooth 2.0 076aa11 (local
+    build: f609b5d plus the ICNT fix).
+  - Tested 10.12.2026 as 1.13 itself (49204 bytes, C094DBF7), same
+    machines, kernel 076aa11:
+      A2000, BoingTooth 2.0 running: 3 reloads, Bluetooth "working", 0 chip
+      resets, no hardware errors; the 1.12 control killed Bluetooth again.
+      The machine ends on 1.13, loaded after a hard reset, network up.
+      A500: 6 loads in two groups of three, each group after a 1.12 load;
+      every start and every scan OK.
   - build.py: both changes are the default; --pulse-wlon and
     --no-sdio-reset build the 1.12 behaviour for tests.
 
