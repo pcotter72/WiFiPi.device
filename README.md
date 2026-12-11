@@ -115,6 +115,21 @@ In [tools/](tools/), see [tools/README.txt](tools/README.txt):
 - `wifipi-scan`: lists the networks in range.
 - `wifilog`: a daemon that writes the driver's connection log.
 
+## CAOSwifi.mni (Miami / MiamiDx)
+
+In [mni/](mni/): a native Miami Native Interface (MNI) driver for the same
+Wi-Fi chip, used by Miami and MiamiDx in place of the SANA-II device. It
+compiles this repository's transport sources (`src/sdio.c`, `init.c`,
+`packet.c` and the others) with `-DWIFI_MNI`, so the chip, firmware and SDIO
+code is the device's. Build with `python mni/build.py` (same toolchain as
+above, `AMIGA_GCC` to point at it). History in
+[mni/CHANGELOG.txt](mni/CHANGELOG.txt).
+
+Version 1.9 is a candidate, not a release. It has the same WL_ON and SDIO
+reset change as CAOSwifi.device 1.13, and passed a first MiamiDx test on an
+Amiga 500 with a PiStorm (Emu68), Pi 4 B. The build from this folder is byte
+for byte the tested binary (50504 bytes, CRC32 FBB19850).
+
 ## License
 
 [Mozilla Public License 2.0](LICENSE), like upstream. The original copyright

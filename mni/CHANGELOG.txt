@@ -1,0 +1,293 @@
+CAOSwifi.mni (formerly wifipi.mni) - Change History
+===================================================
+
+A native Miami Native Interface (MNI) driver for the Broadcom CYW43xx
+SDIO Wi-Fi (Raspberry Pi onboard WLAN) under Emu68 on PiStorm.  Used by
+Miami / MiamiDx in place of the SANA-II wifipi.device, to remove the
+SANA-II overhead that caps wifipi.device throughput.
+
+It is a native-MNI front-end over the WiFiPi SDIO transport: it reuses
+the MNI glue from genet.mni and compiles the WiFiPi.device transport
+sources directly (with -DWIFI_MNI), so the proven chip/firmware/SDIO
+code is shared with the SANA-II device.  Credentials come from
+ENV:Sys/Wireless.prefs (set with ChangeWPA).
+
+
+1.9 CANDIDATE (10.12.2026) - built, first MiamiDx test 11.12.2026 PASS (Pi 4), NOT released
+  - Binary: CAOSwifi.mni.1.9-candidate, 50504 bytes, CRC32 FBB19850
+    ("$VER: CAOSwifi.mni 1.9 (10.12.2026)").  1.8 stays the shipped driver.
+  - Bluetooth on the Raspberry Pi 3A+: the same fix as CAOSwifi.device 1.13.
+    One power line (BT_WL_ON, expander GPIO 1) feeds Wi-Fi and Bluetooth;
+    the driver pulsed it at start and switched it off at unload
+    (mni_glue.c), which killed a running Bluetooth stack.  Now (build.py
+    defines WIFI_KEEP_WLON and WIFI_SDIO_RESET by default) the line is only
+    raised when it is off, never dropped, and the card is reset by CMD52
+    (CCCR 0x06 RES) before CMD0 instead.  --pulse-wlon / --no-sdio-reset
+    build the old behaviour for tests.  Object compare against such a
+    build: only init.o, sdio.o and mni_glue.o differ; in mni_glue.o only
+    the set_extgpio_state(1, 0) call at unload is gone.
+  - Also in this build, from the shared transport and never run under
+    Miami: the 13.11.2026 scan change below, and the CAOSwifi.device
+    1.11/1.12 changes the -DWIFI_MNI build compiles (scan semaphore and
+    scan bookkeeping in packet.c, first-join state reset in
+    wifi_connect.c, new WiFiBase/WiFiUnit fields).
+  - Desk review 10.12.2026 (agy, checked against the source): the MNI
+    reaches WiFi_Init/sdio_init exactly as the device does (same init.c and
+    sdio.c, WiFi_Init(wb, 0, SysBase)), so the CMD52 reset path is the one
+    tested with the device.  The new shared state is initialised on the MNI
+    path (InitSemaphore of wu_ScanSem in init.c outside #ifndef WIFI_MNI,
+    w_TimerBase set by the receiver task in packet.c, w_RejoinBlocked cleared
+    by every join in wifi_connect.c); the host never DMAs or takes an SD
+    interrupt (PIO, EMMC_IRPT_EN 0), so a chip left powered after unload
+    cannot write into freed memory.  Open, older than 1.9: wm_scan's timeout
+    can free the scan request while the receiver task is between taking it
+    from g_mni_scan_req and setting wu_ScanRequest (no Wait in between, so
+    only if the caller's task priority is at or above the receiver's 5:
+    above preempts it, equal can take a time slice there);
+    wm_hw_cleanup does not check its timer OpenDevice; test builds keep the
+    release $VER (only the file name says TEST).
+  - Tested 11.12.2026 on the A500 (an Amiga with a PiStorm (Emu68), Pi 4,
+    OS 3.9, kernel 076aa11, gic400.library 1.11; Bluetooth not tested),
+    through the user path SetNetStack MIAMI / STARTNET / SetNetStack LWIP
+    (lwIP on GeNET in between), three rounds of about 70 s each, all PASS:
+      1. shipped 1.8 (baseline): online, expunged by the switch back
+         (which dropped WL_ON);
+      2. 1.9, first load on that powered-off chip;
+      3. 1.9 again, a reload on a chip 1.9 left powered (the CMD52 path).
+    Each: Miami online (STARTNET's DNS check, MIAMI.1 ISONLINE 1, still
+    so 20 s later), CAOSwifi.mni 1.9 opened (exec list), netsummary
+    "Internet: OK", the library expunged after SetNetStack LWIP, lwIP on
+    GeNET back up.  Not covered: Bluetooth (needs a Pi 3A+), the control
+    build without the CMD52 reset (skipped: run only with the owner
+    reachable), so the run does not show that the reset is NEEDED; no
+    traffic beyond DNS/ping, no scan, no failed join.  wifilog's
+    T:wifidebug was captured for round 1 only; rounds 2-3 left none
+    (cause not known).  Harness: WiFiPi.device/mni-2026-12-11/mni.py.
+  - Before a release: a MiamiDx test on a Pi 3A+ and a Pi 4 (load, unload,
+    reload, online/offline, scan incl. the 8 s timeout, a failed first join,
+    throughput), and BoingTooth running during an unload and a reload.
+
+NOT RELEASED - source change of 13.11.2026, in no binary yet
+  - src/mni_glue.c, wm_scan: the scan request is taken back after the 8 s
+    limit with the unit's new wu_ScanSem held (Forbid before).  The shared
+    packet.c of CAOSwifi.device 1.11 fills a scan in with that semaphore
+    held, because it allocates from the caller's pool and exec.doc says a
+    Forbid does not reliably cover AllocPooled.  Compiles with -DWIFI_MNI
+    (packet.c, init.c, mni_glue.c; no warnings).  NEVER RUN on a machine:
+    test the scan under MiamiDx before the next CAOSwifi.mni release.  The
+    scan watchdog and the drain of the device are not part of the Miami
+    build (#ifndef WIFI_MNI); see the device tree's SCANWATCHDOG-1.11.txt.
+
+1.8 (02.11.2026)
+  - 5 GHz channels are 20 MHz wide by default, 40 or 80 MHz via
+    ENV:CAOSwifi/Width5G - the CAOSwifi.device 1.10 change, which lives in
+    the transport code this driver shares (wifi_connect.c, init.c).
+    Measured 02.11.2026 on an A2000 + PiStorm (Pi 3A+) under MiamiDx, 5 GHz
+    access point at 80 MHz (channels 36-48), 3 x 10 s uploads to a PC
+    counted on the PC, all within one hour: 1.7 (80 MHz) 0.40 MB/s, 40 MHz
+    0.82, 20 MHz 2.7, 1.7 again 0.38-0.40, this build 2.64-2.71; downloads
+    4.8 (80), 4.4 (40), 4.1-4.3 (20).  In these tests this machine never
+    sent more than about 2.7 MB/s under Miami, also on 2.4 GHz (2.2-2.6),
+    so here 20 MHz cost nothing on upload and about 10 % on download; on
+    26.10.2026 an A500 with the same Pi 3A+ did 4.0 MB/s out under Miami
+    uncapped (netio, good phase), so a good link can lose some peak.  That
+    cost has not been measured.  To widen the channel:
+        MakeDir ENVARC:CAOSwifi ENV:CAOSwifi   (once)
+        SetEnv SAVE CAOSwifi/Width5G 80
+    then restart Miami; the chosen width goes to the connection log
+    (wifilog).  The CAOSwifi.device 1.10 CHANGELOG has the A1200
+    measurements and the reasoning.
+  - build.py --bw5g=N (the 01.11.2026 diagnostic option) is retired.
+
+1.7 (31.10.2026)
+  - The CAOSwifi.device 1.9 fix, which lives in the transport code this
+    driver shares (packet.c, wifi_connect.c): firmware commands time out
+    after 2.5 s instead of waiting for ever, every timeout is written to
+    the connection log (wifilog), the bring-up resends a timed-out command
+    (up to twice) and gives up after 6 timeouts (at most 15 s) instead of
+    hanging, and an unanswered bus:rxglom is resent with glom framing -
+    measured on the SANA-II driver: after rxglom=1 the firmware ignores
+    every frame without it.  For Miami this also covers the offline path
+    (DISASSOC/DOWN) and the statistics queries from Miami's context.  See
+    CAOSwifi.device's CHANGELOG (1.9) for the measurements.
+  - build.py --inject-drop: test build that throws the first rxglom answer
+    away ('.injdrop'); never ship it.
+  - Miami re-runs the full bring-up when it goes online again without
+    reloading the driver; then glom framing is already on, and an
+    unanswered rxglom is resent in that framing first, then once without.
+
+1.6 (26.10.2026)
+  - Fixed: Miami could freeze for good right after going online ("searching
+    for IP address" for ever, Miami window dead, the rest of the machine
+    fine) - seen on an A1200 + PiStorm32-lite (CM4) when Miami was started
+    live after lwIP had used CAOSwifi.device, and in about one boot of three
+    into Miami.  Sashimi traces of a good and a bad start differ in one
+    point: in the bad one the FIRST frame handed to Miami, before its DHCP
+    had finished, was an mDNS packet (IPv4 224.0.0.251, delivered by the
+    access point as a unicast frame) from another host; in the good one it
+    was Miami's own DHCP offer.  Two changes:
+      * MNI_15 (online) now waits for the join - E_LINK up (up to 15 s) and
+        the WPA handshake (up to 2 s more) - before returning.  Before, it
+        returned ~50 ms after starting the association and Miami's first
+        DHCP discover went out ~3 s before the link existed; Miami then
+        idled until its 3-s retry, and that idle window is where the
+        freeze struck.  On timeout online is reported as before.
+      * Multicast is held back from Miami until Miami has transmitted with
+        an address (ARP, or IPv4 with a non-zero source): both Ethernet
+        multicast frames and IPv4 packets to 224.0.0.0/4 arriving in unicast
+        frames.  Counted as dropped.  After that everything is delivered
+        exactly as before.
+    Whether Miami's MNI input path mishandles a pre-address multicast packet
+    or something else in that window is not proven; the test matrix on the
+    A1200 (Miami->Miami live ok, MNI->SANA ok, SANA->SANA ok, SANA->MNI
+    froze 3/3, plain boots 3/3 froze in a busy minute, 3/3 fine earlier)
+    and the traces are in wifipi.mni/bench/RESULTS-2026-10-25-lwip.txt.
+  - Debug build: logs the join/key wait, every held-back multicast (first 8)
+    and the moment Miami's address appears.
+
+1.5 (26.10.2026)
+  - Renamed to CAOSwifi.mni (library name, $VER, MNI info name) so the
+    CaffeineOS driver pair is CAOSwifi.device + CAOSwifi.mni and neither
+    collides with Michal Schulz's upstream wifipi.device.  No functional
+    change.  Miami configs must name Miami:MNI/CAOSwifi.mni; the tools
+    (wifilog 1.2, wifipi-scan 1.2, netsummary 1.2, ChangeWPA 2.6) look for
+    CAOSwifi.mni first and still accept wifipi.mni.  ENV:Sys/Wireless.prefs
+    and the CONNLOG semaphore name are unchanged.
+
+1.4 (15.10.2026)
+  - Faster receive and transmit (shared transport, wifipi.device 1.6),
+    ported from Tinic Uro's MPL-2.0 WiFiPi fork: every queued frame is
+    taken per wake-up, a lowest-priority poller wakes the receiver as soon
+    as the chip has data or 200 us after Miami queues a frame (instead of
+    at the next timer tick), a three-step receiver tick (2 ms / 10 ms /
+    VBLANK), SDIO controller waits by register read instead of 10 us
+    steps, and network scans that cover both bands.  To be measured
+    against 1.3.
+  - Shared transport fixes (wifipi.device 1.6): the SDIO interrupt handler
+    no longer sends SEND_STATUS (CMD13), which an SDIO-only card never
+    answers, ahead of every command while the chip's interrupt line is up
+    (stalled the machine at Online on a CM4); the poller, receiver and
+    unit tasks finish under Forbid so Expunge cannot unload their code
+    while they still run; the synchronous firmware commands fail with
+    BCME_NOMEM instead of waiting on a NULL port when CreateMsgPort() or
+    the pool allocation fails.
+  - Expunge is no longer re-entrant: a memory flush arriving while an
+    earlier Expunge is still waiting for the receiver to stop (the stop
+    scripts "Avail FLUSH" a few seconds after Miami's QUIT) is ignored
+    instead of tearing the transport down a second time.
+
+1.3 (15.10.2026)
+  - Keeps reconnecting until the network is back (shared transport,
+    wifipi.device 1.5): after the quick retries, a retry that finds no
+    network (e.g. router reboot) schedules the next one after 2 s, 5 s, then
+    every 10 s while Miami has the interface online, instead of giving up
+    after the first failure.  A wrong password still stops at once.
+  - Shared transport fix (wifipi.device 1.5): SDIO card init now repeats
+    CMD5 until the chip reports "I/O ready" and retries an unanswered CMD5
+    probe (bounded like Linux, 100 tries 10 ms apart); the old single-shot
+    CMD5 let init run on with a chip that was not ready, and a re-init
+    after the driver had been unloaded could fail.
+  - With these changes the "error 3,1" when configuring the interface on
+    an A500/Pi3 (classic PiStorm) with Emu68 d9059de no longer occurs
+    (confirmed on that machine).
+  - A firmware/chip init failure (not just an SDIO failure) is now
+    detected and reported, and the half-initialised transport is freed so
+    the next online attempt starts from scratch.
+  - The Wi-Fi chip is powered off (WL_ON low) when the driver is expunged.
+  - The release build no longer writes to Emu68's debug port (0xdeadbeef);
+    Emu68 9e69a86 prepares to move it above RAM on large-RAM boards.
+    Diagnostics: 'wifilog' and wifipi.mni.debug (Sashimi).
+  - Shared transport fix: mailbox request buffer aligned to the 64-byte
+    ARM cache line, for Emu68's 68040.library 2.0 CachePostDMA (whole-line
+    maintenance with end-line cleaning).  A failed allocation of that
+    buffer now fails init cleanly.
+
+
+1.2 (04.07.2026)
+  - Automatic reconnect after an access-point-side drop (shared transport
+    feature, wifipi.device 1.4).  If the AP kicks the link - the classic
+    case is deauth reason 2 "previous session expired" when the AP still
+    holds a stale session for our MAC, e.g. after switching between
+    wifipi.mni and wifipi.device - the driver re-issues the saved join by
+    itself: up to 3 retries, armed directly on the kick event (link-down
+    can lag ~4 s and Miami's DHCP would give up first), each after a 1 s
+    grace, fired from the receiver task via the async command path.  While
+    a retry is in flight the drop is not reported to the stack (Miami
+    would answer by abandoning the interface).  Wrong-password kicks from
+    APs that use reason 2 instead of 15 are now called out in wifilog: a
+    drop before "password accepted" is flagged, and a reconnect dropped
+    the same way logs "the Wi-Fi password is probably wrong".  Wrong-password failures (reason 15 /
+    supplicant timeout) are never retried.  A deliberate offline (MNI_16 /
+    wm_hw_offline) disarms it.  Progress shows in wifilog
+    ("Reconnecting (attempt 1 of 3)...").
+  - lib_Revision now matches the $VER string (was still 0 while $VER said
+    1.1, so Scout/version tools reported 1.0).
+
+1.1 (rebuilt 02.07.2026)
+  - Rebuilt from the shared transport after a cleanup in wifipi.device 1.3:
+    two leftover EAPOL packet-hexdump debug blocks in the shared packet.c
+    (compiled in unconditionally) were disabled. No functional change to the
+    MNI driver - the TX dump never triggered here (RAW frames carry no
+    ios2_PacketType) and the RX dump is in the SANA-only path. Version stays
+    1.1; the binary is refreshed only so it matches the cleaned source.
+
+1.1 (01.07.2026)  -  sustained-upload TX rework (FTP/Samba serving)
+  - Reworked the transmit path so the Amiga can serve large sustained
+    uploads (FTP / Samba) reliably.  Verified with a full 300 MB Samba
+    upload at a steady ~2.5 MB/s with no stall (the 1.0 path wedged after
+    a while under that load).  Four fixes came together:
+      * TX is now routed through the SANA transport's proven credit-gated,
+        glom-batched sender path (shared with wifipi.device) instead of a
+        private send path.
+      * Reserve 2 SDPCM TX credits for the control path (matches the
+        Broadcom/Cypress driver) so a data flood can no longer starve
+        control frames and deadlock the firmware's credit flow.
+      * Guard the credit window against a wrapped "negative" value so it
+        is never misread as a huge credit count.
+      * Keep the receiver polling at full rate whenever a transmit is
+        pending, so its wake rate can no longer collapse into a crawl
+        during a brief receive gap.
+      * A deep transmit queue so the stack almost never sees back-pressure
+        mid-transfer.
+  - Downloads, interactive use and association are unchanged from 1.0.
+  - Note: the shared fixes also harden the SANA-II wifipi.device (>= 1.2).
+
+1.0 (30.06.2026)  -  first release, complete and HW-validated
+  - Full native-MNI Wi-Fi data path, proven end-to-end on hardware
+    (Pi4 CM, BCM43455): chip init + firmware/CLM upload + MAC read,
+    WPA2-PSK association via the firmware's internal supplicant (no
+    WirelessManager), DHCP, ARP, and bidirectional full-MTU TCP.
+  - Online seam (MNI_15) runs the shared wifi_bring_up: CLM, regulatory
+    country, event mask, glom, internal supplicant, join.
+  - RX delivered from the PIO receiver task to Miami via cbAnnounce /
+    cbDone.  TX (MNI_13) composes the wire frame and sends it as a glom
+    superframe (the firmware comes up with txglom enabled, so a single
+    non-glom frame would be silently dropped - the key bring-up fix);
+    cbTxDone is fired only from the receiver task, never mid-send, with
+    SDPCM flow-control backpressure when the firmware TX window is full.
+  - Throughput: +24% peak RX (2489 -> 3086 KB/s) and +18% peak TX over
+    MiamiDx + wifipi.device, confirming the SANA-II overhead was the cap.
+  - Re-online cycle is clean: the offline seam (MNI_16) disassociates and
+    brings the MAC down, so the next online re-applies country and other
+    DOWN-only iovars without BCME_NOTDOWN.
+  - Regulatory country read back from firmware after the SET to confirm
+    what actually took (logs "DIFFERS" on a silent CLM fallback).
+  - Companion features over private library LVOs: a stats snapshot
+    (-144, for wifipi-stats / sanautil: MAC, RSSI, noise, counters) and
+    scan-while-online (-150, lets wifipi-scan and ChangeWPA list networks
+    while the driver is online and owns the chip - no second chip init).
+  - Connection diagnostics: the driver's ConnLog ring is published as a
+    public named SignalSemaphore so the wifilog daemon can trace
+    connection attempts without opening the SANA device.
+
+  Coexists with the SANA-II wifipi.device (kept installed for tools);
+  one shared credential store (Wireless.prefs).  Works only with Miami /
+  MiamiDx; for Roadshow or other stacks use wifipi.device.
+
+
+Credits and license
+-------------------
+wifipi.mni (c) 2026 Pedro Cotter, licensed MPL-2.0.  A fork of Michal
+Schulz's WiFiPi.device (MPL-2.0); the SDIO/firmware transport is shared
+with that device.  The MNI interface was reverse-engineered from the
+z2-am7990.mni reference driver shipped with Miami (Nordic Global Inc.).
