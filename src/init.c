@@ -1,6 +1,7 @@
 #include <exec/devices.h>
 #include <exec/execbase.h>
 #include <dos/dos.h>
+#include <dos/dosextens.h>
 #include <common/compiler.h>
 
 #if defined(__INTELLISENSE__)
@@ -74,6 +75,15 @@ const struct FirmwareDesc modelCM4Desc[] = {
                   { 0x0000, 0, NULL, NULL, NULL }
 };
 
+/* 1.15: Raspberry Pi 5 and Compute Module 5 (BCM2712).  The CM5 datasheet names
+ * the CYW43455 only, so ONE row (that of the Pi 4B), not the CM4 table with its
+ * 43456 row: another chip revision ends without a match, and RAM:T/wifipi.txt
+ * then names the revision.  FindHardware() knows the family by this table. */
+const struct FirmwareDesc model5Desc[] = {
+    /* 43455   */ { 0x4345, 0x0040, (CONST_STRPTR)"cyfmac43455-sdio.bin", (CONST_STRPTR)"cyfmac43455-sdio.clm_blob", (CONST_STRPTR)"brcmfmac43455-sdio.txt" },
+                  { 0x0000, 0, NULL, NULL, NULL }
+};
+
 const struct ModelDesc FirmwareMatrix[] = 
 {
     { (CONST_STRPTR)"raspberrypi,model-zero-2-w", zero2Desc },
@@ -83,6 +93,8 @@ const struct ModelDesc FirmwareMatrix[] =
     { (CONST_STRPTR)"raspberrypi,3-model-b-plus", model3bplusDesc },
     { (CONST_STRPTR)"raspberrypi,4-model-b", model4bDesc },
     { (CONST_STRPTR)"raspberrypi,4-compute-module", modelCM4Desc },
+    { (CONST_STRPTR)"raspberrypi,5-model-b", model5Desc },
+    { (CONST_STRPTR)"raspberrypi,5-compute-module", model5Desc },
     { NULL, NULL }
 };
 
@@ -848,6 +860,493 @@ CONST_APTR GetPropValueRecursive(APTR key, CONST_STRPTR property, APTR DeviceTre
     return NULL;
 }
 
+/*
+    1.14: the entry of the model table for the board the driver runs on, NULL for
+    a board it was not written for.  Same test as the firmware match below: the
+    first string of the root node's "compatible".  Reads the device tree only.
+*/
+static const struct ModelDesc *KnownBoard(APTR DeviceTreeBase)
+{
+    APTR root = DT_OpenKey((CONST_STRPTR)"/");
+    APTR prop = root ? DT_FindProperty(root, (CONST_STRPTR)"compatible") : NULL;
+    CONST_STRPTR model = prop ? DT_GetPropValue(prop) : NULL;
+    const struct ModelDesc *matrix;
+
+    /* the value stays valid after the close: it lies in the tree (1.13 used it the same way) */
+    if (root != NULL)
+        DT_CloseKey(root);
+
+    if (model == NULL)
+        return NULL;
+
+    for (matrix = FirmwareMatrix; matrix->modelID != NULL; matrix++)
+    {
+        if (_strcmp(matrix->modelID, model) == 0)
+            return matrix;
+    }
+
+    return NULL;
+}
+
+/*
+    1.14: the "reg" base of the node that /aliases/<alias> names, as 1.13 read it
+    (cell address_cells - 1), but only when the alias, its node and a "reg" long
+    enough are really there.  Returns 0 and leaves *base alone otherwise.
+    Reads the device tree only.
+*/
+static int AliasRegBase(CONST_STRPTR alias, ULONG *base, APTR DeviceTreeBase)
+{
+    APTR key = DT_OpenKey((CONST_STRPTR)"/aliases");
+    CONST_STRPTR path;
+    const ULONG *addr;
+    const ULONG *reg = NULL;
+    APTR prop;
+    ULONG address_cells = 1;
+
+    if (key == NULL)
+        return 0;
+
+    prop = DT_FindProperty(key, alias);
+    path = prop ? DT_GetPropValue(prop) : NULL;
+    DT_CloseKey(key);
+    if (path == NULL)
+        return 0;
+
+    key = DT_OpenKey(path);
+    if (key == NULL)
+        return 0;
+
+    addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
+    if (addr != NULL)
+        address_cells = *addr;
+
+    prop = DT_FindProperty(key, (CONST_STRPTR)"reg");
+    if (prop != NULL && address_cells >= 1 && address_cells <= 4 && DT_GetPropLen(prop) >= 4 * address_cells)
+        reg = DT_GetPropValue(prop);
+
+    DT_CloseKey(key);
+    if (reg == NULL)
+        return 0;
+
+    *base = reg[address_cells - 1];
+    return 1;
+}
+
+/*
+    1.14: decide from the device tree alone whether this is a board the driver
+    knows and where its mailbox, SDIO host and GPIO block are.  Up to 1.13 the
+    init took whatever the three aliases gave, also nothing, and went on to
+    write the GPIO function registers, call the mailbox (two poll loops with no
+    timeout) and wait on the system timer.  On a Raspberry Pi Compute Module 5
+    (BCM2712: no "mmc" and no "gpio" alias, another GPIO block, another SDIO
+    host) that meant writes to addresses the tree never named, inside the
+    OpenDevice() the network start waits for (21.12.2026, one start that did
+    not reach Workbench; cause not proven).
+    Returns 1 with w_MailBox, w_SDIOBase and w_GPIOBase set exactly as 1.13 set
+    them on a Pi 3 / Pi 4 / CM4 / Zero; returns 0 with all three NULL and
+    without a single hardware access otherwise.  The caller then leaves w_Unit
+    NULL and WiFi_Open() refuses the open (IOERR_OPENFAIL).
+*/
+/* 1.15: a property of a node as whole 32-bit cells (big-endian, as the 68k is).
+ * Returns the cell count; 0 = no node, no property, no value, or not whole cells.
+ * The value stays valid after the close: it lies in the tree. */
+static ULONG TreeCells(CONST_STRPTR node, CONST_STRPTR name, const ULONG **value, APTR DeviceTreeBase)
+{
+    APTR key = DT_OpenKey(node);
+    APTR prop;
+    ULONG len = 0;
+
+    *value = NULL;
+    if (key == NULL)
+        return 0;
+    prop = DT_FindProperty(key, name);
+    if (prop != NULL)
+    {
+        len = DT_GetPropLen(prop);
+        *value = DT_GetPropValue(prop);
+    }
+    DT_CloseKey(key);
+    if (*value == NULL || len == 0 || (len & 3) != 0)
+    {
+        *value = NULL;
+        return 0;
+    }
+    return len / 4;
+}
+
+/* 1.15: Raspberry Pi 5 / Compute Module 5 under the Emu68 BCM2712 kernel.
+ * The peripherals lie above 4 GB (SDIO2 at 0x10_01100000, the system timer at
+ * 0x10_7c003000); the kernel maps windows into the 32-bit space and says where
+ * in nodes it builds itself.  The addresses differ between kernel builds
+ * (SDIO2: 0xf2300000 in Emu68 PR 359, 0xf7100000 in the 0.2.5 beta kernel), so
+ * they are taken from the tree and from nowhere else:
+ *   /emu68/bcm2712-sdio2  "reg" = { m68k address, size }, "clock-hz" = base clock
+ *   /emu68/bcm2712-mmio   "soc-vc7" = { physical high, physical low, m68k address, size }
+ * The kernel has also set the pin functions and switched WL_ON on before any
+ * driver runs.  Nothing of the Pi 3/4 lookup (the aliases mailbox, mmc, gpio;
+ * on this board "mmc0" is the SD card's host) is used, and the mailbox and
+ * GPIO bases stay NULL.  Reads the tree only. */
+#define BCM2712_PHYS_HIGH       0x10UL
+#define BCM2712_SYSTIMER_CLO    0x7c003004UL    /* low word of the physical address of CLO */
+static int FindHardware2712(struct WiFiBase *WiFiBase, APTR DeviceTreeBase)
+{
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;     /* for bug() in the debug builds */
+    const ULONG *reg, *clk, *vc7;
+    ULONG off;
+
+    (void)SysBase;
+
+    if (TreeCells((CONST_STRPTR)"/emu68/bcm2712-sdio2", (CONST_STRPTR)"reg", &reg, DeviceTreeBase) != 2 ||
+        reg[0] == 0 || reg[1] < SDIO2_CFG_SIZE || reg[0] + SDIO2_CFG_SIZE < reg[0])
+    {
+        D(bug("[WiFi] BCM2712: no usable /emu68/bcm2712-sdio2 reg: no hardware access\n"));
+        return 0;
+    }
+    if (TreeCells((CONST_STRPTR)"/emu68/bcm2712-sdio2", (CONST_STRPTR)"clock-hz", &clk, DeviceTreeBase) != 1 ||
+        clk[0] < 25000000UL || clk[0] > 400000000UL)
+    {
+        D(bug("[WiFi] BCM2712: no usable /emu68/bcm2712-sdio2 clock-hz: no hardware access\n"));
+        return 0;
+    }
+    if (TreeCells((CONST_STRPTR)"/emu68/bcm2712-mmio", (CONST_STRPTR)"soc-vc7", &vc7, DeviceTreeBase) != 4 ||
+        vc7[0] != BCM2712_PHYS_HIGH || BCM2712_SYSTIMER_CLO < vc7[1])
+    {
+        D(bug("[WiFi] BCM2712: no usable /emu68/bcm2712-mmio soc-vc7: no hardware access\n"));
+        return 0;
+    }
+    off = BCM2712_SYSTIMER_CLO - vc7[1];
+    if (vc7[3] < 4 || off > vc7[3] - 4 || vc7[2] + off < vc7[2])
+    {
+        D(bug("[WiFi] BCM2712: the soc-vc7 window does not cover the system timer: no hardware access\n"));
+        return 0;
+    }
+
+    WiFiBase->w_SDIOBase = (APTR)reg[0];
+    WiFiBase->w_SDIOClock = clk[0];
+    WiFiBase->w_TimerCLO = (volatile ULONG *)(vc7[2] + off);
+    WiFiBase->w_IsBCM2712 = 1;
+
+    D(bug("[WiFi] BCM2712: SDIO2 at %08lx, base clock %ld Hz, timer CLO at %08lx\n",
+          (ULONG)WiFiBase->w_SDIOBase, WiFiBase->w_SDIOClock, (ULONG)WiFiBase->w_TimerCLO));
+    return 1;
+}
+
+static int FindHardware(struct WiFiBase *WiFiBase, APTR DeviceTreeBase)
+{
+    const struct ModelDesc *model;
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+    ULONG mbox = 0, mmc = 0, gpio = 0;
+    ULONG address_cells = 1;
+    ULONG cpu_address_cells = 1;
+    const ULONG *addr;
+    const ULONG *cpu_addr;
+    const ULONG *reg = NULL;
+    APTR key;
+    APTR root;
+    APTR prop;
+
+    (void)SysBase;
+
+    model = KnownBoard(DeviceTreeBase);
+    if (model == NULL)
+    {
+        D(bug("[WiFi] Not a board this driver knows: no hardware access, the device will not open\n"));
+        return 0;
+    }
+
+    /* 1.15: the Pi 5 family has its own lookup; nothing below is for it */
+    if (model->firmwareTable == model5Desc)
+        return FindHardware2712(WiFiBase, DeviceTreeBase);
+
+    /* VC4 physical addresses of the mailbox, the EMMC (SDIO) host and the GPIO block */
+    if (!AliasRegBase((CONST_STRPTR)"mailbox", &mbox, DeviceTreeBase) ||
+        !AliasRegBase((CONST_STRPTR)"mmc", &mmc, DeviceTreeBase) ||
+        !AliasRegBase((CONST_STRPTR)"gpio", &gpio, DeviceTreeBase))
+    {
+        D(bug("[WiFi] Device tree without a mailbox, mmc or gpio alias: no hardware access\n"));
+        return 0;
+    }
+
+    /* Open /soc key and learn about VC4 to CPU mapping. Use it to adjust the addresses obtained above */
+    key = DT_OpenKey((CONST_STRPTR)"/soc");
+    root = DT_OpenKey((CONST_STRPTR)"/");
+    if (key == NULL || root == NULL)
+    {
+        if (key != NULL)
+            DT_CloseKey(key);
+        if (root != NULL)
+            DT_CloseKey(root);
+        D(bug("[WiFi] Device tree without /soc: no hardware access\n"));
+        return 0;
+    }
+
+    addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
+    prop = DT_FindProperty(root, (CONST_STRPTR)"#address-cells");
+    cpu_addr = prop ? DT_GetPropValue(prop) : NULL;
+
+    if (addr != NULL)
+        address_cells = *addr;
+
+    if (cpu_addr != NULL)
+        cpu_address_cells = *cpu_addr;
+
+    prop = DT_FindProperty(key, (CONST_STRPTR)"ranges");
+    if (prop != NULL && address_cells >= 1 && address_cells <= 4 && cpu_address_cells >= 1 && cpu_address_cells <= 4 &&
+        DT_GetPropLen(prop) >= 4 * (address_cells + cpu_address_cells))
+        reg = DT_GetPropValue(prop);
+
+    /* the values stay valid after the close: they lie in the tree (1.13 used them the same way) */
+    DT_CloseKey(key);
+    DT_CloseKey(root);
+
+    if (reg == NULL)
+    {
+        D(bug("[WiFi] Device tree /soc without usable ranges: no hardware access\n"));
+        return 0;
+    }
+
+    {
+        ULONG phys_vc4 = reg[address_cells - 1];
+        ULONG phys_cpu = reg[address_cells + cpu_address_cells - 1];
+
+        WiFiBase->w_MailBox = (APTR)(mbox - phys_vc4 + phys_cpu);
+        WiFiBase->w_SDIOBase = (APTR)(mmc - phys_vc4 + phys_cpu);
+        WiFiBase->w_GPIOBase = (APTR)(gpio - phys_vc4 + phys_cpu);
+        /* 1.15: the clock all waits use.  On a Pi 3/4 the address every earlier
+         * version had as a constant in sixteen places. */
+        WiFiBase->w_TimerCLO = (volatile ULONG *)0xf2003004;
+        WiFiBase->w_IsBCM2712 = 0;
+    }
+
+    D(bug("[WiFi]   Mailbox at %08lx\n", (ULONG)WiFiBase->w_MailBox));
+    D(bug("[WiFi]   SDIO regs at %08lx\n", (ULONG)WiFiBase->w_SDIOBase));
+    D(bug("[WiFi]   GPIO regs at %08lx\n", (ULONG)WiFiBase->w_GPIOBase));
+
+    return 1;
+}
+
+/* 1.15: does the driver's clock advance?  Reads only. */
+static int ClockCounts(struct WiFiBase *WiFiBase)
+{
+    ULONG first = WiFi_Now(WiFiBase);
+    ULONG n;
+
+    for (n = 0; n < 100000; n++)
+    {
+        if (WiFi_Now(WiFiBase) != first)
+            return 1;
+    }
+    return 0;
+}
+
+/* 1.15: one line of text into RAM:T/wifipi.txt, the file LoadFirmware() writes
+ * the chip id to - for an init that ends before it gets there.  Needs dos.library
+ * (a Process); silently nothing otherwise. */
+static void InitNote(struct WiFiBase *WiFiBase, CONST_STRPTR text)
+{
+    struct Library *DOSBase = WiFiBase->w_DosBase;
+    BPTR file;
+    ULONG len = 0;
+
+    if (DOSBase == NULL)
+        return;
+    while (text[len] != 0)
+        len++;
+    file = Open((CONST_STRPTR)"RAM:T/wifipi.txt", MODE_NEWFILE);
+    if (file != 0)
+    {
+        Write(file, (APTR)text, len);
+        Close(file);
+    }
+}
+
+/* 1.15, BCM2712 only: the note of a host start that ended early - the step
+ * sdio_init() was in and the host's registers as they stand then (reads only),
+ * so that "the bus power did not stay on", "no card seen" and "no answer to
+ * CMD5" can be told apart without a trace build.  The buffer comes from the
+ * pool: the caller's stack is ramlib's. */
+static STRPTR NoteHex(STRPTR p, CONST_STRPTR name, ULONG v)
+{
+    int i;
+
+    while (*name != 0)
+        *p++ = *name++;
+    for (i = 28; i >= 0; i -= 4)
+    {
+        UBYTE d = (v >> i) & 15;
+        *p++ = (d < 10) ? ('0' + d) : ('a' + d - 10);
+    }
+    return p;
+}
+
+static void InitNote2712(struct WiFiBase *WiFiBase)
+{
+    static const char * const stepName[] = {
+        "before the host reset", "host reset", "card present", "internal clock", "CMD0", "CMD8",
+        "CMD5 (is it an SDIO card)", "CMD5 (voltage)", "clock switch", "CMD3"
+    };
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+    APTR host = WiFiBase->w_SDIOBase;
+    UBYTE step = WiFiBase->w_InitStep;
+    ULONG status, ctl0, ctl1;
+    CONST_STRPTR t;
+    STRPTR buf, p;
+
+    (void)SysBase;
+
+    buf = AllocPooled(WiFiBase->w_MemPool, 512);
+    if (buf == NULL)
+        return;
+    p = buf;
+    for (t = (CONST_STRPTR)"CAOSwifi on a BCM2712: the host start ended at step "; *t != 0; ) *p++ = *t++;
+    if (step <= SDIO_STEP_CMD3)
+    {
+        *p++ = '0' + step;
+        *p++ = ' ';
+        t = (CONST_STRPTR)stepName[step];
+    }
+    else
+        t = (CONST_STRPTR)"? (a step this text does not know)";
+    while (*t != 0)
+        *p++ = *t++;
+    status = rd32(host, EMMC_STATUS);
+    ctl0 = rd32(host, EMMC_CONTROL0);
+    ctl1 = rd32(host, EMMC_CONTROL1);
+    p = NoteHex(p, (CONST_STRPTR)"\nstatus ", status);
+    p = NoteHex(p, (CONST_STRPTR)" control0 ", ctl0);
+    p = NoteHex(p, (CONST_STRPTR)" control1 ", ctl1);
+    p = NoteHex(p, (CONST_STRPTR)" interrupt ", rd32(host, EMMC_INTERRUPT));
+    p = NoteHex(p, (CONST_STRPTR)"\ncfg ", rd32(host, SDIO2_CFG_CTRL));
+    p = NoteHex(p, (CONST_STRPTR)" pinsel ", rd32(host, SDIO2_CFG_SD_PIN_SEL));
+    p = NoteHex(p, (CONST_STRPTR)" cq ", rd32(host, SDIO2_CFG_CQ_CAPABILITY));
+    /* the three bits that matter, in words, at every step (a bus power that
+     * did not stay on ends at CMD5 when "card present" is forced) */
+    for (t = (CONST_STRPTR)"\nbus power (control0 bit 8): "; *t != 0; ) *p++ = *t++;
+    for (t = (CONST_STRPTR)((ctl0 & 0x100) ? "on" : "OFF"); *t != 0; ) *p++ = *t++;
+    for (t = (CONST_STRPTR)". card clock (control1 bit 2): "; *t != 0; ) *p++ = *t++;
+    for (t = (CONST_STRPTR)((ctl1 & 0x4) ? "on" : "off"); *t != 0; ) *p++ = *t++;
+    for (t = (CONST_STRPTR)". card present (status bit 16): "; *t != 0; ) *p++ = *t++;
+    for (t = (CONST_STRPTR)((status & 0x10000) ? "yes" : "NO"); *t != 0; ) *p++ = *t++;
+    if (step == SDIO_STEP_CMD5)
+        t = (CONST_STRPTR)".\nNo answer to CMD5. If the bus power is on: no wireless module on this board, or the carrier holds WL_nDisable low, or WL_ON is off.\n";
+    else
+        t = (CONST_STRPTR)".\n";
+    while (*t != 0)
+        *p++ = *t++;
+    *p = 0;
+    InitNote(WiFiBase, (CONST_STRPTR)buf);
+    FreePooled(WiFiBase->w_MemPool, buf, 512);
+}
+
+#ifdef WIFI_STEPLOG
+/* TEST build (build.py --steplog), BCM2712 only: append "step N" to a file on
+ * disk and close it, BEFORE the step is taken.  Returns 1 when the line is in
+ * the file AND the file system answered the flush with success (a handler
+ * that does not know the packet cannot keep this build's promise: the caller
+ * then makes no start at the first step).  Only from a Process (the init runs in ramlib's, the unit start in
+ * the opener's); nothing on a Pi 3/4.  MODE_READWRITE opens the file or makes
+ * it (dos V36+); the drawer must exist.
+ * A closed file is not yet on the medium: a file system may hold writes back
+ * for any time.  So after the Close the file system gets ACTION_FLUSH (a
+ * packet dos.library has no call for; its port is fh_Type of the handle, read
+ * before the Close) and the step is taken only when that packet has come
+ * back.  What a file system does with it is its own matter (FFS up to V40
+ * answers at once); the run's record must name the file system. */
+int WiFi_StepLog(struct WiFiBase *WiFiBase, ULONG step)
+{
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+    struct Library *DOSBase = WiFiBase->w_DosBase;
+    char line[12];
+    int n = 0, ok = 0;
+    BPTR file;
+
+    if (!WiFiBase->w_IsBCM2712 || DOSBase == NULL || FindTask(NULL)->tc_Node.ln_Type != NT_PROCESS)
+        return 0;
+    line[n++] = 's'; line[n++] = 't'; line[n++] = 'e'; line[n++] = 'p'; line[n++] = ' ';
+    if (step >= 100) step = 99;
+    if (step >= 10) line[n++] = '0' + (step / 10);
+    line[n++] = '0' + (step % 10);
+    line[n++] = '\n';
+    file = Open((CONST_STRPTR)WIFI_STEPLOG_FILE, MODE_READWRITE);
+    if (file != 0)
+    {
+        struct MsgPort *port = ((struct FileHandle *)BADDR(file))->fh_Type;
+
+        if (Seek(file, 0, OFFSET_END) != -1)    /* on an error: no write at the wrong place */
+            ok = (Write(file, line, n) == n);
+        Close(file);
+        if (port == NULL || !DoPkt(port, ACTION_FLUSH, 0, 0, 0, 0, 0))
+            ok = 0;
+    }
+    return ok;
+}
+#endif
+
+/* 1.15, BCM2712 only: the board's Wi-Fi address.  The firmware of the Pi puts
+ * it into the tree ("local-mac-address" of the node the alias "wifi0" names) and
+ * Linux sets it on the chip; without that the chip runs on whatever its own
+ * firmware and the macaddr= line of the NVRAM text file give it, the same on
+ * every board.  Taken only if 6 bytes, not all zero and not a group address.
+ * Called from the unit start, before the address is read back from the chip and
+ * before the first bring-up (wifi_bring_up, which ends with BRCMF_C_UP) - Linux
+ * sets it before the interface is up too.  The result is read back and goes
+ * into the connection log (wifilog): a set the firmware did not take must not
+ * pass unseen. */
+void WiFi_TreeMAC(struct WiFiBase *WiFiBase)
+{
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;     /* for TRACE in the trace builds */
+    APTR DeviceTreeBase = WiFiBase->w_DeviceTreeBase;
+    APTR key, prop;
+    CONST_STRPTR path = NULL;
+    const UBYTE *mac = NULL;
+    ULONG len;
+    LONG rc;
+
+    (void)SysBase;
+    if (!WiFiBase->w_IsBCM2712 || DeviceTreeBase == NULL || WiFiBase->w_SDIO == NULL)
+        return;
+
+    key = DT_OpenKey((CONST_STRPTR)"/aliases");
+    if (key == NULL)
+        return;
+    prop = DT_FindProperty(key, (CONST_STRPTR)"wifi0");
+    if (prop != NULL)
+    {
+        len = DT_GetPropLen(prop);
+        path = DT_GetPropValue(prop);
+        if (path == NULL || len < 2 || len > 128 || path[len - 1] != 0)
+            path = NULL;
+    }
+    DT_CloseKey(key);
+    if (path == NULL)
+        return;
+
+    key = DT_OpenKey(path);
+    if (key == NULL)
+        return;
+    prop = DT_FindProperty(key, (CONST_STRPTR)"local-mac-address");
+    if (prop != NULL && DT_GetPropLen(prop) == 6)
+        mac = DT_GetPropValue(prop);
+    DT_CloseKey(key);
+
+    if (mac == NULL || (mac[0] & 1) != 0 || (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0)
+        return;
+
+    rc = PacketSetVar(WiFiBase->w_SDIO, "cur_etheraddr", mac, 6);
+    {
+        UBYTE now[6] = { 0, 0, 0, 0, 0, 0 };
+        ULONG same = 1;
+        int i;
+
+        PacketGetVar(WiFiBase->w_SDIO, "cur_etheraddr", now, 6);
+        for (i = 0; i < 6; i++)
+            if (now[i] != mac[i])
+                same = 0;
+        CLOG(WiFiBase, "address from the device tree: set rc %ld, the chip %s", (ULONG)rc,
+             (ULONG)(same ? "has it" : "did NOT take it and keeps its own"));
+    }
+}
+
 struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seglist, "a0"), 
                             REGARG(struct ExecBase *SysBase, "a6"))
 {
@@ -855,6 +1354,15 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
     struct WiFiBase *WiFiBase = base;
 
     D(bug("[WiFi] WiFi_Init(%08lx, %08lx, %08lx)\n", (ULONG)base, seglist, (ULONG)SysBase));
+
+    /* 1.14: the fields the refusal and expunge paths test (device.c) are cleared
+     * here, not left to MakeLibrary(): its Autodoc does not promise a cleared
+     * data area.  Nothing has set them before this point (the MNI build hands in
+     * a MEMF_CLEAR base). */
+    WiFiBase->w_Unit = NULL;
+    WiFiBase->w_SDIO = NULL;
+    WiFiBase->w_DosBase = NULL;
+    WiFiBase->w_Expunging = 0;
 
     /* Create mem pool for internal use */
     WiFiBase->w_MemPool = CreatePool(MEMF_ANY, 16384, 4096);
@@ -878,128 +1386,26 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
 
     WiFiBase->w_DeviceTreeBase = DeviceTreeBase = OpenResource((CONST_STRPTR)"devicetree.resource");
 
-    if (DeviceTreeBase && WiFiBase->w_Request)
+    /* 1.14: nothing below may touch hardware before FindHardware() has said
+     * that this is a board the driver knows and has found all three register
+     * bases in the device tree.  The bases are NULL until then (the expunge
+     * path in device.c tests w_MailBox). */
+    WiFiBase->w_MailBox = NULL;
+    WiFiBase->w_SDIOBase = NULL;
+    WiFiBase->w_GPIOBase = NULL;
+    WiFiBase->w_TimerCLO = NULL;        /* 1.15: WiFi_Now() gives 0 until FindHardware() has set it */
+    WiFiBase->w_IsBCM2712 = 0;
+    WiFiBase->w_InitStep = 0;
+
+    if (DeviceTreeBase && WiFiBase->w_Request && FindHardware(WiFiBase, DeviceTreeBase))
     {
-        APTR key;
-
-        /* Get VC4 physical address of mailbox interface. Subsequently it will be translated to m68k physical address */
-        key = DT_OpenKey((CONST_STRPTR)"/aliases");
-        if (key)
+        /* 1.15: everything from here to the closing brace marked "Pi 3/4 only"
+         * is 1.14's set-up of the BCM2835/2711 pins, clock, WL_ON and antenna
+         * through the GPIO block and the mailbox.  A BCM2712 has neither here
+         * (both bases are NULL): the kernel did that work.  The block is not
+         * re-indented, so that its lines stay comparable with 1.14. */
+        if (!WiFiBase->w_IsBCM2712)
         {
-            CONST_STRPTR mbox_alias = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"mailbox"));
-
-            DT_CloseKey(key);
-            
-            if (mbox_alias != NULL)
-            {
-                key = DT_OpenKey(mbox_alias);
-
-                if (key)
-                {
-                    int address_cells = 1;
-
-                    const ULONG * addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
-                   
-                    if (addr != NULL)
-                        address_cells = *addr;
-
-                    const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"reg"));
-
-                    WiFiBase->w_MailBox = (APTR)reg[address_cells - 1];
-
-                    DT_CloseKey(key);
-                }
-            }
-            DT_CloseKey(key);
-        }
-
-        /* Open /aliases and find out the "link" to the emmc */
-        key = DT_OpenKey((CONST_STRPTR)"/aliases");
-        if (key)
-        {
-            CONST_STRPTR mmc_alias = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"mmc"));
-
-            DT_CloseKey(key);
-               
-            if (mmc_alias != NULL)
-            {
-                /* Open the alias and find out the MMIO VC4 physical base address */
-                key = DT_OpenKey(mmc_alias);
-                if (key) {
-                    int address_cells = 1;
-
-                    const ULONG * addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
-
-                    if (addr != NULL)
-                        address_cells = *addr;
-
-                    const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"reg"));
-                    WiFiBase->w_SDIOBase = (APTR)reg[address_cells - 1];
-                    DT_CloseKey(key);
-                }
-            }               
-            DT_CloseKey(key);
-        }
-
-        /* Open /aliases and find out the "link" to the emmc */
-        key = DT_OpenKey((CONST_STRPTR)"/aliases");
-        if (key)
-        {
-            CONST_STRPTR gpio_alias = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"gpio"));
-
-            DT_CloseKey(key);
-               
-            if (gpio_alias != NULL)
-            {
-                /* Open the alias and find out the MMIO VC4 physical base address */
-                key = DT_OpenKey(gpio_alias);
-                if (key) {
-                    int address_cells = 1;
-
-                    const ULONG * addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
-
-                    if (addr != NULL)
-                        address_cells = *addr;
-
-                    const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"reg"));
-                    WiFiBase->w_GPIOBase = (APTR)reg[address_cells - 1];
-                    DT_CloseKey(key);
-                }
-            }               
-            DT_CloseKey(key);
-        }
-
-        /* Open /soc key and learn about VC4 to CPU mapping. Use it to adjust the addresses obtained above */
-        key = DT_OpenKey((CONST_STRPTR)"/soc");
-        if (key)
-        {
-            int address_cells = 1;
-            int cpu_address_cells = 1;
-
-            const ULONG * addr = GetPropValueRecursive(key, (CONST_STRPTR)"#address-cells", DeviceTreeBase);
-            const ULONG * cpu_addr = DT_GetPropValue(DT_FindProperty(DT_OpenKey((CONST_STRPTR)"/"), (CONST_STRPTR)"#address-cells"));
-            
-            if (addr != NULL)
-                address_cells = *addr;
-
-            if (cpu_addr != NULL)
-                cpu_address_cells = *cpu_addr;
-
-            const ULONG *reg = DT_GetPropValue(DT_FindProperty(key, (CONST_STRPTR)"ranges"));
-
-            ULONG phys_vc4 = reg[address_cells - 1];
-            ULONG phys_cpu = reg[address_cells + cpu_address_cells - 1];
-
-            WiFiBase->w_MailBox = (APTR)((ULONG)WiFiBase->w_MailBox - phys_vc4 + phys_cpu);
-            WiFiBase->w_SDIOBase = (APTR)((ULONG)WiFiBase->w_SDIOBase - phys_vc4 + phys_cpu);
-            WiFiBase->w_GPIOBase = (APTR)((ULONG)WiFiBase->w_GPIOBase - phys_vc4 + phys_cpu);
-
-            D(bug("[WiFi]   Mailbox at %08lx\n", (ULONG)WiFiBase->w_MailBox));
-            D(bug("[WiFi]   SDIO regs at %08lx\n", (ULONG)WiFiBase->w_SDIOBase));
-            D(bug("[WiFi]   GPIO regs at %08lx\n", (ULONG)WiFiBase->w_GPIOBase));
-
-            DT_CloseKey(key);
-        }
 
         D(bug("[WiFi] Configuring GPIO alternate functions\n"));
 
@@ -1088,13 +1494,13 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
              * "off" call to end of the "on" call, CLO microseconds) and the
              * line state after. */
             ULONG wl_before = get_extgpio_state(1, WiFiBase);
-            ULONG t0 = LE32(*(volatile ULONG *)0xf2003004);
+            ULONG t0 = WiFi_Now(WiFiBase);
             set_extgpio_state(1, 0, WiFiBase);
             ULONG ack0 = LE32(((volatile ULONG *)WiFiBase->w_Request)[1]);
-            ULONG t1 = LE32(*(volatile ULONG *)0xf2003004);
+            ULONG t1 = WiFi_Now(WiFiBase);
             set_extgpio_state(1, 1, WiFiBase);
             ULONG ack1 = LE32(((volatile ULONG *)WiFiBase->w_Request)[1]);
-            ULONG t2 = LE32(*(volatile ULONG *)0xf2003004);
+            ULONG t2 = WiFi_Now(WiFiBase);
             ULONG wl_after = get_extgpio_state(1, WiFiBase);
             TRACE(WiFiBase, "wl_on before %ld, off ack %lx %ldus, on ack %lx, low %ldus, after %ld",
                   wl_before, ack0, t1 - t0, ack1, t2 - t1, wl_after);
@@ -1143,6 +1549,8 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
         }
         D(bug("\n"));
 
+        }   /* Pi 3/4 only */
+
         if (FindTask(NULL)->tc_Node.ln_Type == NT_PROCESS)
         {
             WiFiBase->w_DosBase = OpenLibrary((CONST_STRPTR)"dos.library", 0);
@@ -1151,16 +1559,39 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
             D(bug("[WiFi] I'm a task\n"));
 
         TRACE(WiFiBase, "init: sdio_init start, task %lx", (ULONG)FindTask(NULL));
-        struct SDIO * sdio = sdio_init(WiFiBase);
+        struct SDIO * sdio = NULL;
+        /* 1.15: on a BCM2712 the clock's address comes from the tree; before
+         * any wait depends on it, see that it counts.  If it stands, no wait
+         * of the driver would ever end: no start. */
+#ifdef WIFI_STEPLOG
+        /* TEST build: no step is taken that could not be written down first */
+        if (WiFiBase->w_IsBCM2712 && !WiFi_StepLog(WiFiBase, WIFI_STEP_CLOCKCHECK))
+            InitNote(WiFiBase, (CONST_STRPTR)"CAOSwifi steplog build: " WIFI_STEPLOG_FILE " cannot be written, or the file system refused the flush. No start.\n");
+        else
+#endif
+        if (WiFiBase->w_IsBCM2712 && !ClockCounts(WiFiBase))
+            InitNote(WiFiBase, (CONST_STRPTR)"CAOSwifi: the timer at the address the device tree gives does not count. No start.\n");
+        else
+        {
+            sdio = sdio_init(WiFiBase);
+            if (sdio == NULL && WiFiBase->w_IsBCM2712)
+                InitNote2712(WiFiBase);
+        }
         TRACE(WiFiBase, "init: sdio_init -> %lx", (ULONG)sdio);
         if (sdio)
         {
             WiFiBase->w_SDIO = sdio;
+#ifdef WIFI_STEPLOG
+            WiFi_StepLog(WiFiBase, WIFI_STEP_CHIP);
+#endif
             int chip_ok = chip_init(sdio);
             TRACE(WiFiBase, "init: chip_init -> %ld", (ULONG)chip_ok);
             if (chip_ok)
             {
                 struct WiFiUnit *unit; 
+#ifdef WIFI_STEPLOG
+                WiFi_StepLog(WiFiBase, WIFI_STEP_RECEIVER);
+#endif
                 StartPacketReceiver(sdio);
                 unit = AllocPooledClear(WiFiBase->w_MemPool, sizeof(struct WiFiUnit));
                 unit->wu_Base = WiFiBase;
@@ -1182,6 +1613,9 @@ struct WiFiBase * WiFi_Init(REGARG(struct WiFiBase *base, "d0"), REGARG(BPTR seg
         }
     }
 
+#ifdef WIFI_STEPLOG
+    WiFi_StepLog(WiFiBase, WIFI_STEP_INITDONE);
+#endif
     D(bug("[WiFi] WiFi_Init done\n"));
     TRACE(WiFiBase, "init: done, unit %lx", (ULONG)WiFiBase->w_Unit);
 

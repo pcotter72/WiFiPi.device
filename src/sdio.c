@@ -30,25 +30,23 @@
  * read every time round (one register read) and the clock (BCM system timer
  * CLO, 1 MHz) only decides the timeout.
  */
-static inline ULONG sdio_now(void)
-{
-    return LE32(*(volatile ULONG *)0xf2003004);
-}
-
-#define TIMEOUT_WAIT(check_func, tout) \
-    do { ULONG _t0 = sdio_now(); \
-         while (!(check_func)) { if ((ULONG)(sdio_now() - _t0) > (ULONG)(tout)) break; } } while(0)
+/* 1.15: the clock is WiFi_Now(base) (wifipi.h), not a fixed address. */
+#define TIMEOUT_WAIT(base, check_func, tout) \
+    do { ULONG _t0 = WiFi_Now(base); \
+         while (!(check_func)) { if ((ULONG)(WiFi_Now(base) - _t0) > (ULONG)(tout)) break; } } while(0)
 
 void delay_us(ULONG us, struct WiFiBase *WiFiBase)
 {
-    (void)WiFiBase;
-    ULONG timer = LE32(*(volatile ULONG*)0xf2003004);
-    ULONG end = timer + us;
+    if (WiFiBase->w_TimerCLO == NULL)   /* 1.15: no clock known - do not wait for ever */
+        return;
+    /* 1.14: elapsed time instead of an end value.  The old form (wait for the
+     * wrap when "end" overflowed, then wait until the counter passed "end")
+     * waited one full counter period, 71 min 35 s, when the task was held off
+     * while the 32-bit 1 MHz counter passed "end" and wrapped between two
+     * reads.  The unsigned difference is right across the wrap. */
+    ULONG start = WiFi_Now(WiFiBase);
 
-    if (end < timer) {
-        while (end < LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
-    }
-    while (end > LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
+    while ((ULONG)(WiFi_Now(WiFiBase) - start) < us) asm volatile("nop");
 }
 
 // Set the clock dividers to generate a target value
@@ -118,6 +116,15 @@ int switch_clock_rate(ULONG base_clock, ULONG target_rate, struct WiFiBase *WiFi
     ULONG divider = get_clock_divider(base_clock, target_rate);
 
     // Wait for the command inhibit (CMD and DAT) bits to clear
+    if (WiFiBase->w_IsBCM2712)
+    {
+        /* 1.15: on the new host the wait has an end (1 s) and the caller fails
+         * the init on it.  The Pi 3/4 loop below is 1.14's, untouched. */
+        TIMEOUT_WAIT(WiFiBase, (rd32(WiFiBase->w_SDIOBase, EMMC_STATUS) & 0x3) == 0, 1000000);
+        if (rd32(WiFiBase->w_SDIOBase, EMMC_STATUS) & 0x3)
+            return -1;
+    }
+    else
     while(rd32(WiFiBase->w_SDIOBase, EMMC_STATUS) & 0x3)
         delay_us(1000, WiFiBase);
 
@@ -132,6 +139,16 @@ int switch_clock_rate(ULONG base_clock, ULONG target_rate, struct WiFiBase *WiFi
     control1 |= divider;
     wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL1, control1);
     delay_us(2000, WiFiBase);
+
+    if (WiFiBase->w_IsBCM2712)
+    {
+        /* 1.15: on the new host the card clock is switched on again only when
+         * the internal clock reports stable (bit 1), as the first clock set-up
+         * in sdio_init() requires it; the Pi 3/4 path goes on as 1.14 does. */
+        TIMEOUT_WAIT(WiFiBase, (rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & 0x2), 1000000);
+        if ((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & 0x2) == 0)
+            return -1;
+    }
 
     // Enable the SD clock
     control1 |= (1 << 2);
@@ -148,7 +165,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
     sdio->s_LastCMDSuccess = 0;
 
     // Check Command Inhibit (bounded by the command's timeout)
-    TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_STATUS) & 0x1) == 0, timeout);
+    TIMEOUT_WAIT(sdio->s_WiFiBase, (rd32(sdio->s_SDIO, EMMC_STATUS) & 0x1) == 0, timeout);
 
     // Is the command with busy?
     if((cmd & SD_CMD_RSPNS_TYPE_MASK) == SD_CMD_RSPNS_TYPE_48B)
@@ -161,7 +178,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
             // Not an abort command
 
             // Wait for the data line to be free (bounded by the command's timeout)
-            TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_STATUS) & 0x2) == 0, timeout);
+            TIMEOUT_WAIT(sdio->s_WiFiBase, (rd32(sdio->s_SDIO, EMMC_STATUS) & 0x2) == 0, timeout);
         }
     }
 
@@ -179,7 +196,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
     //SDCardBase->sd_Delay(10, SDCardBase);
 
     // Wait for command complete interrupt
-    TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_INTERRUPT) & 0x8001), timeout);
+    TIMEOUT_WAIT(sdio->s_WiFiBase, (rd32(sdio->s_SDIO, EMMC_INTERRUPT) & 0x8001), timeout);
     ULONG irpts = rd32(sdio->s_SDIO, EMMC_INTERRUPT);
 
     // Clear command complete status
@@ -232,7 +249,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
 
         while(cur_block < sdio->s_BlocksToTransfer)
         {
-            TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_INTERRUPT) & (wr_irpt | 0x8000)), timeout);
+            TIMEOUT_WAIT(sdio->s_WiFiBase, (rd32(sdio->s_SDIO, EMMC_INTERRUPT) & (wr_irpt | 0x8000)), timeout);
             irpts = rd32(sdio->s_SDIO, EMMC_INTERRUPT);
             wr32(sdio->s_SDIO, EMMC_INTERRUPT, 0xffff0000 | wr_irpt);
 
@@ -290,7 +307,7 @@ void cmd_int(ULONG cmd, ULONG arg, ULONG timeout, struct SDIO *sdio)
             wr32(sdio->s_SDIO, EMMC_INTERRUPT, 0xffff0002);
         else
         {
-            TIMEOUT_WAIT((rd32(sdio->s_SDIO, EMMC_INTERRUPT) & 0x8002), timeout);
+            TIMEOUT_WAIT(sdio->s_WiFiBase, (rd32(sdio->s_SDIO, EMMC_INTERRUPT) & 0x8002), timeout);
             irpts = rd32(sdio->s_SDIO, EMMC_INTERRUPT);
             wr32(sdio->s_SDIO, EMMC_INTERRUPT, 0xffff0002);
 
@@ -621,10 +638,12 @@ static int brcmf_sdio_htclk(struct SDIO *sdio, UBYTE on, UBYTE pendingOK)
         }
 
         /* Otherwise, wait here (polling) for HT Avail */
-        timeout = LE32(*(volatile ULONG*)0xf2003004) + PMU_MAX_TRANSITION_DLY * 10;
+        /* 1.14: elapsed time; the end value "timeout <= counter" gave up at
+         * once when the end value had wrapped and the counter had not yet. */
+        timeout = WiFi_Now(sdio->s_WiFiBase);
         while (!SBSDIO_CLKAV(clkctl, sdio->s_ALPOnly)) {
             clkctl = sdio->ReadByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, sdio);
-            if (timeout <= LE32(*(volatile ULONG*)0xf2003004))
+            if ((ULONG)(WiFi_Now(sdio->s_WiFiBase) - timeout) >= (ULONG)(PMU_MAX_TRANSITION_DLY * 10))
                 break;
             delay_us(10000, sdio->s_WiFiBase);
             bug("[WiFi] Waiting...\n");
@@ -857,13 +876,19 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
 
     D(bug("[WiFi]   vendor %lx, sdversion %lx, slot_status %lx\n", vendor, sdversion, slot_status));
 
+    STEP(WiFiBase, SDIO_STEP_RESET);
+    if (WiFiBase->w_IsBCM2712)
+        TRACE(WiFiBase, "2712: before reset cfg %lx pinsel %lx cq %lx ctl0 %lx",
+              rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_CTRL), rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_SD_PIN_SEL),
+              rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_CQ_CAPABILITY), rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL0));
+
     ULONG control1 = rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1);
     control1 |= (1 << 24);
     // Disable clock
     control1 &= ~(1 << 2);
     control1 &= ~(1 << 0);
     wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL1, control1);
-    TIMEOUT_WAIT((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & (0x7 << 24)) == 0, 1000000);
+    TIMEOUT_WAIT(WiFiBase, (rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & (0x7 << 24)) == 0, 1000000);
     if((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & (7 << 24)) != 0)
     {
         D(bug("[WiFi]   controller did not reset properly\n"));
@@ -876,7 +901,43 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
             rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1),
             rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL2)));
 
-    TIMEOUT_WAIT(rd32(WiFiBase->w_SDIOBase, EMMC_STATUS) & (1 << 16), 500000);
+    STEP(WiFiBase, SDIO_STEP_PRESENT);
+    if (WiFiBase->w_IsBCM2712)
+    {
+        /* 1.15, BCM2712 SDIO2 (Pi 5 / CM5).  After the host reset above, which
+         * clears the standard registers:
+         *  - the radio is soldered on and has no card-detect line: force "card
+         *    present" (Linux sdhci-brcmstb.c, sdhci_brcmstb_cfginit_2712: clear
+         *    SDCD_N_TEST_LEV, set SDCD_N_TEST_EN) and select the SD pin set
+         *    (sdhci_bcm2712_set_clock: PIN_SEL = SD);
+         *  - switch the bus power on, 3.3 V: SDHCI power control is byte 0x29 =
+         *    bits 8-15 of the word at 0x28 (voltage select 0x0e, then power on
+         *    0x01; Linux writes both at once on this host, sdhci_set_power_noreg -
+         *    the end value is the same 0x0f).  The Pi 3/4 host needs no such write; this one gives no
+         *    "card inserted" and no clock to the card without it.
+         * Pins and the WL_ON line are the kernel's work and are not touched. */
+        ULONG cfg = rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_CTRL);
+        ULONG pin = rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_SD_PIN_SEL);
+        ULONG ctl0 = rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL0);
+
+        TRACE(WiFiBase, "2712: after reset cfg %lx pinsel %lx cq %lx ctl0 %lx", cfg, pin,
+              rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_CQ_CAPABILITY), ctl0);
+
+        cfg = (cfg & ~SDIO2_CFG_CTRL_SDCD_N_TEST_LEV) | SDIO2_CFG_CTRL_SDCD_N_TEST_EN;
+        wr32(WiFiBase->w_SDIOBase, SDIO2_CFG_CTRL, cfg);
+        pin = (pin & ~SDIO2_CFG_SD_PIN_SEL_MASK) | SDIO2_CFG_SD_PIN_SEL_SD;
+        wr32(WiFiBase->w_SDIOBase, SDIO2_CFG_SD_PIN_SEL, pin);
+
+        ctl0 = (ctl0 & ~0x0000ff00UL) | 0x00000e00UL;       /* 3.3 V selected, power still off */
+        wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL0, ctl0);
+        wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL0, ctl0 | 0x00000100UL);     /* power on */
+
+        TRACE(WiFiBase, "2712: set cfg %lx pinsel %lx ctl0 %lx status %lx",
+              rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_CTRL), rd32(WiFiBase->w_SDIOBase, SDIO2_CFG_SD_PIN_SEL),
+              rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL0), rd32(WiFiBase->w_SDIOBase, EMMC_STATUS));
+    }
+
+    TIMEOUT_WAIT(WiFiBase, rd32(WiFiBase->w_SDIOBase, EMMC_STATUS) & (1 << 16), 500000);
     ULONG status_reg = rd32(WiFiBase->w_SDIOBase, EMMC_STATUS);
     if((status_reg & (1 << 16)) == 0)
     {
@@ -887,6 +948,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
 
     D(bug("[WiFi]   status: %08lx\n", status_reg));
 
+    STEP(WiFiBase, SDIO_STEP_CLOCK);
     // Clear control2
     wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL2, 0);
 
@@ -898,9 +960,9 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
 
     control1 |= f_id;
 
-    control1 |= (7 << 16);		// data timeout = TMCLK * 2^10
+    control1 |= ((WiFiBase->w_IsBCM2712 ? 0xeUL : 7UL) << 16);	// data timeout = TMCLK * 2^10 (Pi 3/4, as before); 1.15: the longest, 0xe, on a BCM2712
     wr32(WiFiBase->w_SDIOBase, EMMC_CONTROL1, control1);
-    TIMEOUT_WAIT((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & 0x2), 1000000);
+    TIMEOUT_WAIT(WiFiBase, (rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & 0x2), 1000000);
     if((rd32(WiFiBase->w_SDIOBase, EMMC_CONTROL1) & 0x2) == 0)
     {
         D(bug("[WiFI]   controller's clock did not stabilise within 1 second\n"));
@@ -980,6 +1042,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
 #endif
 
     // Send CMD0 to the card (reset to idle state)
+    STEP(WiFiBase, SDIO_STEP_CMD0);
     cmd(GO_IDLE_STATE, 0, 500000, sdio);
     if(FAIL(sdio))
     {
@@ -992,6 +1055,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
     // Voltage supplied = 0x1 = 2.7-3.6V (standard)
     // Check pattern = 10101010b (as per PLSS 4.3.13) = 0xAA
 
+    STEP(WiFiBase, SDIO_STEP_CMD8);
     cmd(SEND_IF_COND, 0x1aa, 500000, sdio);
 
     if(CMD_TIMEOUT(sdio))
@@ -1029,7 +1093,8 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
      * with the bound Linux uses for CMD5 (mmc_send_io_op_cond: 100 tries,
      * 10 ms apart; each unanswered try also spends the 10 ms command
      * timeout, so up to ~2 s) before concluding there is no SDIO card. */
-    ULONG cmd5_t0 = LE32(*(volatile ULONG*)0xf2003004);
+    STEP(WiFiBase, SDIO_STEP_CMD5);
+    ULONG cmd5_t0 = WiFi_Now(WiFiBase);
     ULONG cmd5_tries = 0;
     for (;;)
     {
@@ -1043,7 +1108,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
         delay_us(10000, WiFiBase);
     }
     TRACE(WiFiBase, "CMD5: res0 %lx after %ld tries %ldms", sdio->s_Res0, cmd5_tries,
-          (LE32(*(volatile ULONG*)0xf2003004) - cmd5_t0) / 1000);
+          (WiFi_Now(WiFiBase) - cmd5_t0) / 1000);
     (void)cmd5_t0;
     if(!TIMEOUT(sdio))
     {
@@ -1073,7 +1138,8 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
      * as Linux mmc_send_io_op_cond: 100 tries, 10 ms apart (up to ~2 s when
      * every try also runs into the 10 ms command timeout). */
     D(bug("[WiFi] Set host voltage to 3.3V\n"));
-    ULONG vcmd5_t0 = LE32(*(volatile ULONG*)0xf2003004);
+    STEP(WiFiBase, SDIO_STEP_CMD5V);
+    ULONG vcmd5_t0 = WiFi_Now(WiFiBase);
     ULONG vcmd5_tries = 0;
     for (;;)
     {
@@ -1095,18 +1161,28 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
         delay_us(10000, WiFiBase);
     }
     TRACE(WiFiBase, "CMD5 3.3V: res0 %lx after %ld tries %ldms", sdio->s_Res0, vcmd5_tries,
-          (LE32(*(volatile ULONG*)0xf2003004) - vcmd5_t0) / 1000);
+          (WiFi_Now(WiFiBase) - vcmd5_t0) / 1000);
     (void)vcmd5_t0;
     D(bug("[WiFi] CMD5 response %08lx\n", sdio->s_Res0));
 
     /* The card is SDIO. Increase speed to standard 25MHz and obtain CID as well as RCA */
-    ULONG _clk = (SD_CLOCK_NORMAL + 50000) / 100000;
+    /* 1.15: SD_CLOCK_2712 on a BCM2712 (see sdio.h); there the switch can fail
+     * (host stays busy for 1 s) and the init ends.  Pi 3/4: as in 1.14. */
+    STEP(WiFiBase, SDIO_STEP_CLKSW);
+    ULONG _rate = WiFiBase->w_IsBCM2712 ? SD_CLOCK_2712 : SD_CLOCK_NORMAL;
+    ULONG _clk = (_rate + 50000) / 100000;
     D(bug("[WiFi] Switching clock to %ld.%ldMHz\n", _clk / 10, _clk % 10));
-    switch_clock_rate(WiFiBase->w_SDIOClock, SD_CLOCK_NORMAL, WiFiBase);
+    (void)_clk;
+    if (switch_clock_rate(WiFiBase->w_SDIOClock, _rate, WiFiBase) != 0)
+    {
+        FreePooled(WiFiBase->w_MemPool, sdio, sizeof(struct SDIO));
+        { TRACE(WiFiBase, "sdio_init fail @line %ld", (ULONG)__LINE__); return NULL; }
+    }
 
     delay_us(10000, WiFiBase);
 
     // Send CMD3 to enter the data state
+    STEP(WiFiBase, SDIO_STEP_CMD3);
     cmd(SEND_RELATIVE_ADDR, 0, 500000, sdio);
     if(FAIL(sdio))
     {
@@ -1138,6 +1214,7 @@ struct SDIO *sdio_init(struct WiFiBase *WiFiBase)
 
     D(bug("[WiFi] SDIO @ %08lx\n", (ULONG)sdio));
 
+    WiFiBase->w_InitStep = 0;
     return sdio;
 }
 

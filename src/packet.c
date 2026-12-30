@@ -1629,9 +1629,9 @@ int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE coun
  * receiver sees traffic again.  The timer tick stays: it wakes everything
  * when the machine was idle.
  */
-static inline ULONG PollClock(void)
+static inline ULONG PollClock(const struct WiFiBase *base)
 {
-    return LE32(*(volatile ULONG *)0xf2003004);     /* BCM system timer CLO, 1 MHz */
+    return WiFi_Now(base);                          /* BCM system timer CLO, 1 MHz (1.15: wifipi.h) */
 }
 
 /* Data TX credit as the receiver's TX block computes it: the firmware's
@@ -1673,7 +1673,7 @@ static void PacketPoller(struct SDIO *sdio)
         if (got & SIGBREAKF_CTRL_C)
             break;
 
-        ULONG since = PollClock();
+        ULONG since = PollClock(sdio->s_WiFiBase);
         ULONG queued = 0;       /* when the first waiting write was seen, 0 = none */
         for (;;)
         {
@@ -1681,7 +1681,7 @@ static void PacketPoller(struct SDIO *sdio)
 
             if (!IsMsgPortEmpty(sdio->s_SenderPort) && PollTxCredit(sdio))
             {
-                ULONG now = PollClock();
+                ULONG now = PollClock(sdio->s_WiFiBase);
 
                 if (queued == 0)
                     queued = now ? now : 1;
@@ -1702,10 +1702,10 @@ static void PacketPoller(struct SDIO *sdio)
                 sdio->s_PollAsleep = FALSE;
                 if (got & SIGBREAKF_CTRL_C)
                     goto out;
-                since = PollClock();
+                since = PollClock(sdio->s_WiFiBase);
                 continue;
             }
-            if ((ULONG)(PollClock() - since) > POLL_GRACE_US)
+            if ((ULONG)(PollClock(sdio->s_WiFiBase) - since) > POLL_GRACE_US)
                 break;
         }
     }
@@ -1874,7 +1874,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
     SendIO(&cur->tr_node);
 
     /* when this station last sent or was sent to; the tick slows after PACKET_QUIET_US */
-    ULONG lastTraffic = PollClock();
+    ULONG lastTraffic = PollClock(WiFiBase);
 
     // Clear PACKET_INITIAL_FETCH_SIZE bytes of RX buffer
     UBYTE *buffer = sdio->s_RXBuffer;
@@ -2382,7 +2382,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                     waitDelay = PACKET_WAIT_DELAY_MIN;
                     waitDelayTimeout = PACKET_WAIT_DELAY_MAX / PACKET_WAIT_DELAY_MIN;
                 }
-                else if ((ULONG)(PollClock() - lastTraffic) > PACKET_QUIET_US)
+                else if ((ULONG)(PollClock(WiFiBase) - lastTraffic) > PACKET_QUIET_US)
                 {
                     waitDelay = PACKET_WAIT_DELAY_IDLE;
                     waitDelayTimeout = 1;
@@ -2520,12 +2520,12 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             /* a frame for this station or one sent is traffic; a broadcast
                the LAN made is not, and does not start the poller either */
             if (sdio->s_RxUnicast || sendTransfer)
-                lastTraffic = PollClock();
+                lastTraffic = PollClock(WiFiBase);
             if (!pollDead && (sdio->s_RxUnicast || sendTransfer || (sigSet & pollMask)))
                 PokePoller(sdio);
 #ifdef WIFI_TRACE
             {
-                ULONG trNow = PollClock();
+                ULONG trNow = PollClock(WiFiBase);
 
                 if ((ULONG)(trNow - tr_t0) >= 1000000)
                 {
@@ -4378,14 +4378,14 @@ void StartPacketReceiver(struct SDIO *sdio)
 
 void delay_us(ULONG us, struct WiFiBase *WiFiBase)
 {
-    (void)WiFiBase;
-    ULONG timer = LE32(*(volatile ULONG*)0xf2003004);
-    ULONG end = timer + us;
+    /* 1.14: elapsed time instead of an end value.  The old form (wait for the
+     * wrap when "end" overflowed, then wait until the counter passed "end")
+     * waited one full counter period, 71 min 35 s, when the task was held off
+     * while the 32-bit 1 MHz counter passed "end" and wrapped between two
+     * reads.  The unsigned difference is right across the wrap. */
+    ULONG start = WiFi_Now(WiFiBase);
 
-    if (end < timer) {
-        while (end < LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
-    }
-    while (end > LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
+    while ((ULONG)(WiFi_Now(WiFiBase) - start) < us) asm volatile("nop");
 }
 delay_us(5000000, sdio->s_WiFiBase);
 

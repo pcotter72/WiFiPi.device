@@ -22,7 +22,7 @@
 #define XSTR(s) STR(s)
 
 #define WIFIPI_VERSION  1     /* fork: deviates from upstream 0.x line */
-#define WIFIPI_REVISION 13
+#define WIFIPI_REVISION 15
 #define WIFIPI_PRIORITY -100
 
 struct WiFiUnit;
@@ -213,6 +213,19 @@ struct WiFiBase
                                                taken as 20                  */
     UBYTE               w_Width5GFromEnv;   /* w_Width5G came from the ENV
                                                variable (for the log line)  */
+    UBYTE               w_IsBCM2712;        /* 1.15: a Raspberry Pi 5 / CM5 under
+                                               the Emu68 BCM2712 kernel: SDIO2
+                                               host, no mailbox, no GPIO block */
+    volatile ULONG *    w_TimerCLO;         /* 1.15: the 1 MHz counter every wait
+                                               and timeout of the driver reads
+                                               (BCM system timer CLO, little-
+                                               endian).  Set by FindHardware():
+                                               0xf2003004 on a Pi 3/4, the
+                                               kernel's "soc-vc7" window + 0x3004
+                                               on a BCM2712; NULL on a board the
+                                               gate refused (WiFi_Now() is 0)  */
+    UBYTE               w_InitStep;         /* 1.15: SDIO_STEP_* sdio_init() was
+                                               in when it ended; 0 = came through */
 };
 
 struct WiFiNetwork {
@@ -430,6 +443,19 @@ static inline uint64_t LE64(uint64_t x) { return __builtin_bswap64(x); }
 static inline uint32_t LE32(uint32_t x) { return __builtin_bswap32(x); }
 static inline uint16_t LE16(uint16_t x) { return __builtin_bswap16(x); }
 
+/* 1.15: the ONE reader of the driver's clock (microseconds, wraps after
+ * 71 min 35 s; use unsigned differences).  Up to 1.14 sixteen places read the
+ * Pi 3/4 address 0xf2003004 themselves - also the trace lines of a board the
+ * gate had refused.  0 when no clock is known - a wait on a clock that is
+ * always 0 would never end: delay_us() returns at once then, and no wait is
+ * entered before FindHardware() has set the clock (on a BCM2712: before
+ * ClockCounts() has seen it advance). */
+static inline ULONG WiFi_Now(const struct WiFiBase *base)
+{
+    volatile ULONG *clo = base->w_TimerCLO;
+    return clo ? LE32(*clo) : 0;
+}
+
 static inline ULONG rd32(APTR addr, ULONG offset)
 {
     APTR addr_off = (APTR)((ULONG)addr + offset);
@@ -492,17 +518,17 @@ ULONG ScanElapsedSecs(ULONG now, ULONG then, ULONG freq);
     do { ULONG _cla[] = {0, __VA_ARGS__}; ConnLog((base), (CONST_STRPTR)(string), &_cla[1]); } while(0)
 
 /* Diagnostic trace (build.py --trace): a CLOG line prefixed with the BCM
- * system-timer CLO in ms (0xf2003004, as delay_us uses).  RAM ring only, so it
+ * system-timer CLO in ms (WiFi_Now(), as delay_us uses).  RAM ring only, so it
  * barely changes timing; read it with 'wifilog' (T:wifidebug).  Compiled out
  * in every normal build. */
 #if defined(WIFI_TRACE) && defined(WIFI_TRACE_SERIAL)
 /* build.py --trace-serial: same lines, printed through bug() (RawPutChar ->
  * Sashimi) so they survive a device that never finishes its init. */
 #define TRACE(base, string, ...) \
-    do { (void)(base); bug("[T %ld] " string "\n", LE32(*(volatile ULONG *)0xf2003004) / 1000, __VA_ARGS__); } while (0)
+    do { bug("[T %ld] " string "\n", WiFi_Now(base) / 1000, __VA_ARGS__); } while (0)
 #elif defined(WIFI_TRACE)
 #define TRACE(base, string, ...) \
-    CLOG((base), "%ld " string, LE32(*(volatile ULONG *)0xf2003004) / 1000, __VA_ARGS__)
+    CLOG((base), "%ld " string, WiFi_Now(base) / 1000, __VA_ARGS__)
 #else
 #define TRACE(base, string, ...) do { } while (0)
 #endif
@@ -529,6 +555,27 @@ APTR AllocVecPooled(APTR pool, ULONG byteSize);
 void FreeVecPooled(APTR pool, APTR buf);
 void ProcessDataPacket(struct SDIO *, UBYTE *, ULONG);
 void ParseConfig(struct WiFiBase *WiFiBase);
+void WiFi_TreeMAC(struct WiFiBase *WiFiBase);
+
+/* 1.15: STEP() notes where the start is (w_InitStep, for the note of an early
+ * end).  The TEST build "build.py --steplog" also appends the step to a file
+ * on DISK and closes it BEFORE the step is taken, on a BCM2712 only: if the
+ * machine stops inside the driver's start, the last line of that file says
+ * where.  Not for a release: it writes to a volume from inside the init. */
+#ifdef WIFI_STEPLOG
+#define WIFI_STEPLOG_FILE "SYS:T/cm5w/steps.txt"
+int WiFi_StepLog(struct WiFiBase *WiFiBase, ULONG step);
+#define STEP(base, n) do { (base)->w_InitStep = (n); WiFi_StepLog((base), (n)); } while (0)
+#else
+#define STEP(base, n) do { (base)->w_InitStep = (n); } while (0)
+#endif
+/* steps outside sdio_init(), written by the --steplog build only */
+#define WIFI_STEP_CLOCKCHECK    20  /* before the timer is read (ClockCounts) */
+#define WIFI_STEP_CHIP          30  /* host start through; chip set-up and firmware load next */
+#define WIFI_STEP_RECEIVER      40  /* chip set-up through; receiver task next */
+#define WIFI_STEP_INITDONE      50  /* init through */
+#define WIFI_STEP_ADDRESS       60  /* unit start: before the address from the tree is set */
+#define WIFI_STEP_ADDRESSDONE   61  /* after it */      /* 1.15, init.c: BCM2712 only */
 void ReportEvents(struct WiFiUnit *unit, ULONG eventSet);
 
 #endif

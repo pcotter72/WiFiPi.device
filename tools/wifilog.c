@@ -39,7 +39,7 @@ struct ExecBase   *SysBase;
 struct DosLibrary *DOSBase;
 
 static const char verTag[] __attribute__((used)) =
-    "$VER: wifilog 1.2 (26.10.2026) by Pedro Cotter";
+    "$VER: wifilog 1.3 (06.12.2026) by Pedro Cotter";
 
 #define PORTNAME  "WIFILOG"
 #define LOGFILE   "T:wifidebug"
@@ -91,6 +91,22 @@ static BOOL sana_device_loaded(void)
     loaded = (FindName(&SysBase->DeviceList, (STRPTR)DEVNAME) != NULL);
     Permit();
     return loaded;
+}
+
+/* 1.3: open the SANA-II device only while it is in exec's device list, with
+ * the look-up and the OpenDevice under ONE Forbid.  Up to 1.2 the look-up
+ * (sana_device_loaded) and the OpenDevice were apart, with four allocations
+ * in between: had the device been expunged there, OpenDevice would have gone
+ * to disk for it - the cold load the comment above forbids.  The caller
+ * creates its ports and requests first; nothing here allocates or calls DOS. */
+static BOOL open_loaded_sana(struct IOSana2Req *ior)
+{
+    BOOL ok = FALSE;
+    Forbid();
+    if (FindName(&SysBase->DeviceList, (STRPTR)DEVNAME) != NULL)
+        ok = (OpenDevice((CONST_STRPTR)DEVNAME, 0, (struct IORequest *)ior, 0) == 0);
+    Permit();
+    return ok;
 }
 
 /* Pull all new log lines from the driver and append them to the file. */
@@ -314,8 +330,7 @@ static int run_daemon(void)
                         devio = (struct IOSana2Req *)CreateIORequest(devPort, sizeof(struct IOSana2Req));
                         evio  = (struct IOSana2Req *)CreateIORequest(evPort,  sizeof(struct IOSana2Req));
                     }
-                    if (devio && evio &&
-                        OpenDevice((CONST_STRPTR)DEVNAME, 0, (struct IORequest *)devio, 0) == 0)
+                    if (devio && evio && open_loaded_sana(devio))
                     {
                         devOpen = 1;
                         evio->ios2_Req.io_Device    = devio->ios2_Req.io_Device;
@@ -328,6 +343,15 @@ static int run_daemon(void)
                         state = ST_SANA;
                         FPuts(fh, (CONST_STRPTR)"=== attached: " DEVNAME " (SANA-II) ===\n");
                         Flush(fh);
+                    }
+                    else
+                    {
+                        /* 1.3: not attached - give the ports and requests back
+                         * (up to 1.2 they were lost and made anew every tick). */
+                        if (evio)    { DeleteIORequest((struct IORequest *)evio);  evio  = NULL; }
+                        if (devio)   { DeleteIORequest((struct IORequest *)devio); devio = NULL; }
+                        if (evPort)  { DeleteMsgPort(evPort);   evPort  = NULL; }
+                        if (devPort) { DeleteMsgPort(devPort);  devPort = NULL; }
                     }
                 }
             }
@@ -545,7 +569,7 @@ static int do_wait(LONG timeout_secs)
                 devPort = CreateMsgPort();
                 if (devPort)
                     devio = (struct IOSana2Req *)CreateIORequest(devPort, sizeof(struct IOSana2Req));
-                if (devio && OpenDevice((CONST_STRPTR)DEVNAME, 0, (struct IORequest *)devio, 0) == 0)
+                if (devio && open_loaded_sana(devio))
                 {
                     devOpen = 1;
                     state = ST_SANA;

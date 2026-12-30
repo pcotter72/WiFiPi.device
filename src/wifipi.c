@@ -45,14 +45,16 @@
 
 static inline void delay_us(ULONG us, struct WiFiBase *WiFiBase)
 {
-    (void)WiFiBase;
-    ULONG timer = LE32(*(volatile ULONG*)0xf2003004);
-    ULONG end = timer + us;
+    if (WiFiBase->w_TimerCLO == NULL)   /* 1.15: no clock known - do not wait for ever */
+        return;
+    /* 1.14: elapsed time instead of an end value.  The old form (wait for the
+     * wrap when "end" overflowed, then wait until the counter passed "end")
+     * waited one full counter period, 71 min 35 s, when the task was held off
+     * while the 32-bit 1 MHz counter passed "end" and wrapped between two
+     * reads.  The unsigned difference is right across the wrap. */
+    ULONG start = WiFi_Now(WiFiBase);
 
-    if (end < timer) {
-        while (end < LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
-    }
-    while (end > LE32(*(volatile ULONG*)0xf2003004)) asm volatile("nop");
+    while ((ULONG)(WiFi_Now(WiFiBase) - start) < us) asm volatile("nop");
 }
 
 static struct Core *brcm_chip_get_core(struct Chip *chip, UWORD coreID)

@@ -50,6 +50,35 @@ wifilog 1.2 (26.10.2026)
     by the published ConnLog semaphore, so both MNI names work.
 
 
+wifilog 1.3 (06.12.2026)
+  - Attaching to the SANA-II driver: the check "is CAOSwifi.device loaded"
+    and the OpenDevice are now one step (both under one Forbid).  Up to 1.2
+    they were apart; had the driver been removed from memory in between,
+    OpenDevice would have looked for it on disk, the cold load wifilog must
+    never do.  On an installed system that search finds nothing (the driver
+    is in DEVS:Networks, the search covers DEVS: and the current
+    directory), so 1.2 only failed to attach there and tried again.
+  - Fixed: when that open failed, the daemon lost two message ports and two
+    I/O requests and made new ones on its next try.
+  - No change to the log, to "wifilog wait" or to "wifilog stop".
+  - Built with the fixed compiler (bebbo's -fbbb pass off).
+  - Read from the generated code (not run): in 1.2 the OpenDevice of the
+    Wi-Fi driver stands outside any Forbid, in the logger and in "wifilog
+    wait"; in 1.3 it stands in one place only, between Forbid + FindName
+    and Permit.  The other OpenDevice calls open timer.device.
+  - Tested 06.12.2026 on an Amiga with a PiStorm (Emu68), OS 3.9, with
+    CAOSwifi.device 1.10 and the lwIP stack, 1.2 and 1.3 side by side, the
+    network stopped and the driver out of memory before each run: the
+    logger started before the interface attaches to the driver (two openers
+    while it runs, one after "wifilog stop") and writes the same marker
+    lines and "Wi-Fi CONNECTED"; "wifilog wait 60" returns 0 when the join
+    is done and leaves one opener.
+    NOT tested: the closed gap itself (the driver would have to leave
+    memory within microseconds), the give-back of ports and requests
+    (nothing makes the open fail while the driver is loaded), and the
+    attach to the MNI driver (it runs only under Miami).
+
+
 wifipi-scan 1.1 (25.10.2026)
   - Default SANA-II device is CAOSwifi.device; the cold-load path tries
     CAOSwifi.device, then wifipi.device.
@@ -65,7 +94,56 @@ wifipi-scan 1.3 (14.11.2026)
     network is still return code 0.  Wanted now because CAOSwifi.device 1.11
     answers a scan the Wi-Fi chip does not finish with error 9, wire 17.
 
+wifipi-scan 1.4 (06.12.2026)
+  - When the native MNI driver is active, the tool opens CAOSwifi.mni (then
+    wifipi.mni) only if that library is already loaded: it looks in exec's
+    list and opens it under one Forbid, as wifipi-stats 1.2 does.  Up to 1.3
+    a plain OpenLibrary could search the disk for the library.  If the MNI
+    driver is active but its library is not loaded, the tool says so and
+    ends with return code 20.
+  - Unchanged: without the MNI driver the tool opens the SANA-II device and,
+    if it is not loaded, loads CAOSwifi.device from DEVS:Networks or DEVS:.
+  - Built with the fixed compiler (bebbo's -fbbb pass off).
+  - Tested 06.12.2026 on an Amiga with a PiStorm (Emu68), OS 3.9, with
+    CAOSwifi.device 1.10 and the lwIP stack, network up: one scan with 1.3
+    and one with 1.4, both return code 0 with a network list; the driver's
+    open count is 1 before and after.  This is the unchanged SANA-II path.
+    NOT tested: the changed MNI branch (it runs only under Miami with
+    CAOSwifi.mni or wifipi.mni).
+
 
 wifipi-stats 1.1 (25.10.2026)
   - Default device is CAOSwifi.device (pass wifipi.device or an .mni name
     as before to watch another driver).
+
+wifipi-stats 1.2 (06.12.2026)
+  - Opens a driver only when it is already loaded: it looks in exec's list
+    and opens by the driver's own name, both under one Forbid.  Up to 1.1
+    a driver that was not loaded made the system search DEVS: on disk on
+    every refresh (every 2 s by default), and a driver name given with a
+    path could load the driver from disk.  The window now says "driver not
+    loaded" and keeps checking the list, without touching the disk.
+  - With the default target, when the native MNI driver (CAOSwifi.mni,
+    then wifipi.mni) owns the Wi-Fi chip, the tool shows the MNI driver's
+    statistics, as wifipi-scan does.  It never opens CAOSwifi.device then,
+    so the chip is never driven by two drivers.  If the MNI driver is
+    active but its library is not in the list, the window says so.
+  - Fixed: up to 1.1 every failed attempt to open the driver created a new
+    message port and I/O request and never freed them, so with the driver
+    not loaded the tool lost a signal bit and some memory every refresh.
+  - Fixed: when listbrowser.gadget (not part of Kickstart 3.1), a library or
+    the timer could not be opened, 1.1 emptied its row list before setting it
+    up and read address 0 (an Enforcer hit, possibly a crash).
+  - Does not depend on OpenDevicePatch or any other OpenDevice patch.
+  - Built with the fixed compiler (bebbo's -fbbb pass off).
+  - Tested 06.12.2026 on an Amiga with a PiStorm (Emu68), OS 3.9, with
+    CAOSwifi.device 1.10 and the lwIP stack: network up, 1.2 opens the
+    loaded driver and shows its statistics; driver not loaded (SnoopDos,
+    40 s each), 1.1 made 14 OpenDevice calls, each followed by two disk
+    lookups (DEVS: and the current directory), and lost 1664 bytes; 1.2
+    made none and lost nothing.
+    (Corrected 06.12.: this line first said "and Miami" and "both DEVS:
+    directories".  The machine ran lwIP, ENV:TCPSTACK = STACKLWIP, and the
+    second lookup was the caller's current directory.)  NOT tested: the MNI
+    path (CAOSwifi.mni / wifipi.mni active), and a system without
+    listbrowser.gadget (the list fix was checked in the generated code only).

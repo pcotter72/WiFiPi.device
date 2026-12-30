@@ -9,7 +9,9 @@
 //   S2_GETSPECIALSTATS -> RSSI / noise / TX-rate records (driver 0.4+)
 //   S2_GETSTATIONADDRESS -> MAC
 // The device must already be loaded/online (Miami opens it); this tool opens
-// it as an additional shared opener.
+// it as an additional shared opener.  1.2: it opens a driver only when it is
+// already resident (never from disk, never onto the Wi-Fi chip), and with the
+// default target it reads the native MNI driver when that one owns the chip.
 //
 // GUI/update strategy is the same allocation-free dirty-row ListBrowser design
 // as genet-mni-stats: nodes are built once, only changed cell text is pushed,
@@ -37,6 +39,7 @@
  * the target name ends in ".mni" we OpenLibrary() it and read its stats snapshot
  * (LVO -144) instead of issuing SANA-II commands. */
 #include "wifipi_mni_stats.h"
+#include "wifipi_connlog.h"   /* 1.2: WIFIPI_CONNLOG_SEM_NAME -- detect the MNI driver */
 
 struct ExecBase      *SysBase;
 struct IntuitionBase *IntuitionBase;
@@ -44,7 +47,7 @@ struct DosLibrary    *DOSBase;
 struct Library       *ListBrowserBase;
 
 static const char verTag[] __attribute__((used)) =
-    "$VER: wifipi-stats 1.1 (25.10.2026) by Pedro Cotter";
+    "$VER: wifipi-stats 1.2 (06.12.2026) by Pedro Cotter";
 
 /* --- native MNI support --------------------------------------------------- */
 static struct Library      *s_mni;          /* wifipi.mni library base        */
@@ -109,6 +112,8 @@ static int chan_to_freq(int ch)
 
 static char s_dev_name[64] = DEV_NAME_DEFAULT;
 static int  s_refresh_secs = REFRESH_SECS_DEFAULT;
+static int  s_name_given;       /* 1.2: the user named a driver (else the default)   */
+static int  s_mni_lost;         /* 1.2: MNI driver active, but its library not found */
 
 #define WIN_LEFT    50
 #define WIN_TOP     50
@@ -341,6 +346,19 @@ static void build_status_rows(struct Gadget *lb, struct Window *win,
     attach_list(lb, win);
 }
 
+/* 1.2: why nothing is shown; the rows are rebuilt only when the reason changes. */
+static int s_shown_reason = -1;
+static void show_not_open(struct Gadget *lb, struct Window *win)
+{
+    int reason = s_mni_lost ? 1 : 0;
+    if (reason == s_shown_reason) return;
+    s_shown_reason = reason;
+    if (reason)
+        build_status_rows(lb, win, "MNI driver active,", "its library not found");
+    else
+        build_status_rows(lb, win, "driver not loaded", "(is the interface online?)");
+}
+
 /* ------------------------------------------------------------------ */
 
 static ULONG s_prev_rxp, s_prev_txp;
@@ -424,23 +442,80 @@ static void resize_lb(struct Gadget *lb, struct Window *win)
     RefreshGList(lb, win, NULL, -1);
 }
 
+/* 1.2: a driver is only ever opened when it is already resident.  The look at
+ * exec's list and the open happen in ONE Forbid, so an expunge cannot come in
+ * between: the open then never makes ramlib search DEVS:/LIBS: on disk (1.1
+ * did that on every refresh tick while the driver was not loaded) and never
+ * loads a driver onto the Wi-Fi chip.  Opening is by the node's own name (the
+ * file part of the argument), which exec finds in its list.  Exec calls the
+ * driver's Open under Forbid anyway; nothing here calls DOS inside the Forbid. */
+static struct Library *open_resident_lib(CONST_STRPTR name)
+{
+    struct Library *lib = NULL;
+    Forbid();
+    if (FindName(&SysBase->LibList, (STRPTR)name) != NULL)
+        lib = OpenLibrary(name, 0);
+    Permit();
+    return lib;
+}
+
+static int open_resident_dev(CONST_STRPTR name, struct IORequest *ior)
+{
+    int ok = 0;
+    Forbid();
+    if (FindName(&SysBase->DeviceList, (STRPTR)name) != NULL)
+        ok = (OpenDevice(name, 0, ior, 0) == 0);
+    Permit();
+    return ok;
+}
+
+/* TRUE if the native MNI driver owns the chip: it publishes its connection-log
+ * semaphore (the same test as wifipi-scan and wifilog). */
+static int mni_driver_active(void)
+{
+    int present;
+    Forbid();
+    present = (FindSemaphore((STRPTR)WIFIPI_CONNLOG_SEM_NAME) != NULL);
+    Permit();
+    return present;
+}
+
 static int open_dev(void)
 {
+    s_mni_lost = 0;
+
+    /* Default target and the MNI driver is running: read the MNI driver's own
+     * statistics (CAOSwifi.mni first, then the pre-rename name, as wifipi-scan).
+     * Never fall back to the SANA-II device then: the device and the MNI driver
+     * must not both drive the chip. */
+    if (!s_name_given && !s_is_mni && mni_driver_active()) {
+        s_mni = open_resident_lib((CONST_STRPTR)"CAOSwifi.mni");
+        if (!s_mni) s_mni = open_resident_lib((CONST_STRPTR)"wifipi.mni");
+        if (!s_mni) { s_mni_lost = 1; return 0; }
+        s_is_mni = 1;
+        strncpy(s_dev_name, (const char *)s_mni->lib_Node.ln_Name, sizeof(s_dev_name) - 1);
+        s_dev_name[sizeof(s_dev_name) - 1] = 0;
+        s_dev_open = 1;
+        return 1;
+    }
+
     if (s_is_mni) {
         /* The MNI driver is a library; reading its stats never touches the
          * chip, so this is safe even while Miami drives it. */
-        s_mni = OpenLibrary((CONST_STRPTR)s_dev_name, 0);
+        s_mni = open_resident_lib(FilePart((CONST_STRPTR)s_dev_name));
         if (!s_mni) return 0;
         s_dev_open = 1;
         return 1;
     }
 
-    s_devPort = CreateMsgPort();
+    /* 1.1 created a new port and IORequest on every failed attempt and never
+     * freed them (a signal bit and memory lost every tick): create them once. */
+    if (!s_devPort) s_devPort = CreateMsgPort();
     if (!s_devPort) return 0;
-    s_req = (struct IOSana2Req *)CreateIORequest(s_devPort, sizeof(struct IOSana2Req));
+    if (!s_req) s_req = (struct IOSana2Req *)CreateIORequest(s_devPort, sizeof(struct IOSana2Req));
     if (!s_req) return 0;
     /* Shared open, no buffer management needed for stats queries. */
-    if (OpenDevice((CONST_STRPTR)s_dev_name, 0, (struct IORequest *)s_req, 0) != 0)
+    if (!open_resident_dev(FilePart((CONST_STRPTR)s_dev_name), (struct IORequest *)s_req))
         return 0;
     s_dev_open = 1;
     return 1;
@@ -466,15 +541,19 @@ int main(int argc, char **argv)
         else {
             strncpy(s_dev_name, argv[arg], sizeof(s_dev_name) - 1);
             s_dev_name[sizeof(s_dev_name) - 1] = 0;
+            s_name_given = 1;
         }
     }
     s_is_mni = is_mni_name(s_dev_name);
 
     SysBase         = *(struct ExecBase **)4UL;
+    /* 1.2: before the first goto - the cleanup empties this list; up to 1.1 a
+     * missing library or timer sent it RemHead on an unset list (address 0). */
+    NewList(&s_list);
     DOSBase         = (struct DosLibrary    *)OpenLibrary((CONST_STRPTR)"dos.library", 37);
     IntuitionBase   = (struct IntuitionBase *)OpenLibrary((CONST_STRPTR)"intuition.library", 37);
     ListBrowserBase =                         OpenLibrary((CONST_STRPTR)"gadgets/listbrowser.gadget", 0);
-    if (!IntuitionBase || !ListBrowserBase) goto cleanup;
+    if (!DOSBase || !IntuitionBase || !ListBrowserBase) goto cleanup;   /* 1.2: FilePart needs dos */
 
     me = FindTask(NULL);
     old_pri = SetTaskPri(me, TOOL_PRI);
@@ -489,7 +568,6 @@ int main(int argc, char **argv)
 
     open_dev();   /* may fail if device not loaded yet; retried each tick */
 
-    NewList(&s_list);
     snprintf(s_title, sizeof(s_title), "%s Statistics", s_dev_name);
 
     win = (struct Window *)OpenWindowTags(NULL,
@@ -519,8 +597,7 @@ int main(int argc, char **argv)
         build_stats_rows(lb_gad, win); rows_built = 2;
         update_stats(lb_gad, win);
     } else {
-        build_status_rows(lb_gad, win, "device not loaded", "(is the interface online?)");
-        rows_built = 1;
+        show_not_open(lb_gad, win); rows_built = 1;
     }
 
     if (timer_open) {
@@ -547,7 +624,15 @@ int main(int argc, char **argv)
             }
             if (!done && (sig & timer_sig)) {
                 WaitIO((struct IORequest *)timerIO);
-                if (!s_dev_open) open_dev();
+                if (!s_dev_open) {
+                    if (open_dev()) {
+                        /* the MNI driver may have been chosen: name it */
+                        snprintf(s_title, sizeof(s_title), "%s Statistics", s_dev_name);
+                        SetWindowTitles(win, (CONST_STRPTR)s_title, (CONST_STRPTR)~0UL);
+                    } else {
+                        show_not_open(lb_gad, win);
+                    }
+                }
                 if (s_dev_open) {
                     if (rows_built != 2) { build_stats_rows(lb_gad, win); rows_built = 2; }
                     update_stats(lb_gad, win);
@@ -570,7 +655,7 @@ cleanup:
         RemoveGList(win, lb_gad, -1);
         DisposeObject(lb_gad);
     }
-    free_rows();
+    if (ListBrowserBase) free_rows();   /* FreeListBrowserNode needs the gadget library */
     if (win)         CloseWindow(win);
     if (s_is_mni)    { if (s_mni) CloseLibrary(s_mni); }
     else if (s_dev_open) CloseDevice((struct IORequest *)s_req);

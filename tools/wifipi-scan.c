@@ -19,6 +19,8 @@
 #include <exec/types.h>
 #include <exec/io.h>
 #include <exec/memory.h>
+#include <exec/execbase.h>
+#include <exec/libraries.h>
 #include <clib/alib_protos.h>
 #include <devices/sana2.h>
 #include <devices/sana2wireless.h>
@@ -32,7 +34,7 @@ struct DosLibrary *DOSBase;
 struct Library    *UtilityBase;
 
 static const char verTag[] __attribute__((used)) =
-    "$VER: wifipi-scan 1.3 (14.11.2026) by Pedro Cotter";
+    "$VER: wifipi-scan 1.4 (06.12.2026) by Pedro Cotter";
 
 #define MNI_MAX_SCAN 48
 
@@ -67,8 +69,21 @@ static LONG mni_scan_call(struct Library *libbase, APTR buf, ULONG maxEntries)
     return d0ret;
 }
 
+/* 1.4: open a library only if it is in exec's list already.  Find and open
+ * under one Forbid, so the node cannot go away in between and OpenLibrary
+ * never falls through to a disk search (the same rule as wifipi-stats 1.2). */
+static struct Library *open_resident_lib(CONST_STRPTR name)
+{
+    struct Library *lib = NULL;
+    Forbid();
+    if (FindName(&SysBase->LibList, (STRPTR)name) != NULL)
+        lib = OpenLibrary(name, 0);
+    Permit();
+    return lib;
+}
+
 /* Scan via the loaded MNI driver (it owns the chip; we can't open the SANA
- * device).  OpenLibrary finds Miami's resident wifipi.mni instance. */
+ * device).  Opens Miami's resident CAOSwifi.mni / wifipi.mni instance. */
 static int scan_via_mni(void)
 {
     struct Library *mni;
@@ -76,10 +91,10 @@ static int scan_via_mni(void)
     LONG n, i;
 
     /* CAOSwifi.mni (1.5+) first, then the pre-rename name. */
-    mni = OpenLibrary((CONST_STRPTR)"CAOSwifi.mni", 0);
-    if (!mni) mni = OpenLibrary((CONST_STRPTR)"wifipi.mni", 0);
+    mni = open_resident_lib((CONST_STRPTR)"CAOSwifi.mni");
+    if (!mni) mni = open_resident_lib((CONST_STRPTR)"wifipi.mni");
     if (!mni) {
-        Printf((CONST_STRPTR)"wifipi-scan: the MNI driver is active but OpenLibrary failed.\n");
+        Printf((CONST_STRPTR)"wifipi-scan: the MNI driver is active but its library is not loaded.\n");
         return RETURN_FAIL;
     }
 

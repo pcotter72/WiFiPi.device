@@ -224,6 +224,14 @@ void StartUnit(struct WiFiUnit *unit)
      * with the MNI driver (see init.c wifi_load_prefs). */
     wifi_load_prefs(WiFiBase);
 
+#ifdef WIFI_STEPLOG
+    WiFi_StepLog(WiFiBase, WIFI_STEP_ADDRESS);
+#endif
+    WiFi_TreeMAC(WiFiBase);     /* 1.15: Pi 5 / CM5 only - the board's address from the device tree */
+#ifdef WIFI_STEPLOG
+    WiFi_StepLog(WiFiBase, WIFI_STEP_ADDRESSDONE);
+#endif
+
     PacketGetVar(WiFiBase->w_SDIO, "cur_etheraddr", unit->wu_OrigEtherAddr, 6);
 
     D(bug("[WiFi.0] Ethernet addr: %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n",

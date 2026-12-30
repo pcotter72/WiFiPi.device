@@ -37,7 +37,13 @@ as the device name, so order does not matter:
 Requirements
 ------------
   - listbrowser.gadget (ReAction, part of AmigaOS 3.2)
-  - the target SANA-II device loaded and online
+  - the target SANA-II device loaded and online.  Since 1.2 the tool opens
+    a driver only when it is already loaded (by the file part of the name,
+    which must equal the driver's own name, in exact case); it never loads
+    one from disk.
+    With the default target and the native MNI driver active, it shows the
+    MNI driver's statistics instead.  An explicitly named driver is opened
+    only if it is loaded; the tool never loads one.
 
 Building
 --------

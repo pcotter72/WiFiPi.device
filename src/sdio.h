@@ -39,6 +39,35 @@
 #define SD_CLOCK_ID         400000
 #define SD_CLOCK_NORMAL     41600000
 #define SD_CLOCK_HIGH       52000000
+/* 1.15, BCM2712 (Pi 5 / CM5) SDIO2: the base clock is 200 MHz and
+ * get_clock_divider() rounds to a power of two, so a request of 41.6 MHz would
+ * give 50 MHz - above what the card may take before high speed is switched on
+ * (nothing here switches it on).  25 MHz divides exactly (200 / 8). */
+#define SD_CLOCK_2712       25000000
+
+/* 1.15: the configuration block of the BCM2712 SDHCI host, 0x400 above the
+ * standard registers (Linux sdhci-brcmstb.c: SDIO_CFG_CTRL, _SD_PIN_SEL). */
+#define SDIO2_CFG_CTRL              0x400
+#define SDIO2_CFG_CTRL_SDCD_N_TEST_EN   0x80000000UL   /* force the card-detect state ... */
+#define SDIO2_CFG_CTRL_SDCD_N_TEST_LEV  0x40000000UL   /* ... to this level (0 = present) */
+#define SDIO2_CFG_SD_PIN_SEL        0x444
+#define SDIO2_CFG_SD_PIN_SEL_MASK   0x3UL
+#define SDIO2_CFG_SD_PIN_SEL_SD     0x2UL
+#define SDIO2_CFG_CQ_CAPABILITY     0x44c              /* Linux writes (3 << 12) | base clock in MHz here; this
+                                                          driver only READS it, for the diagnosis note */
+#define SDIO2_CFG_SIZE              0x450              /* the host block the driver touches: up to CQ_CAPABILITY */
+
+/* 1.15: where sdio_init() is (WiFiBase->w_InitStep), for the note an init
+ * leaves that ends early.  0 = it came through. */
+#define SDIO_STEP_RESET     1   /* host reset */
+#define SDIO_STEP_PRESENT   2   /* card present */
+#define SDIO_STEP_CLOCK     3   /* internal clock stable at 400 kHz */
+#define SDIO_STEP_CMD0      4
+#define SDIO_STEP_CMD8      5
+#define SDIO_STEP_CMD5      6   /* is it an SDIO card */
+#define SDIO_STEP_CMD5V     7   /* voltage window */
+#define SDIO_STEP_CLKSW     8   /* switch to the working clock */
+#define SDIO_STEP_CMD3      9   /* relative address */
 
 #define SD_CMD_INDEX(a)		((a) << 24)
 #define SD_CMD_TYPE_NORMAL	0x0

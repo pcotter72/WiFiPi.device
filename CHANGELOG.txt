@@ -10,6 +10,123 @@ from upstream's 0.x numbering at 1.0 to mark its added features; see
 FORK.md.  Upstream copyright is retained.
 
 
+1.15 (23.12.2026)
+  - Raspberry Pi 5 and Compute Module 5 (BCM2712) under the Emu68 BCM2712
+    kernel: a second family behind the board gate of 1.14.  The radio there
+    is the CYW43455 of the Pi 4, on the SDIO2 host.  The kernel maps that host
+    into the 32-bit space, sets the pins and switches the radio on (WL_ON)
+    before any driver runs, and says where things are in nodes it builds
+    itself.  The driver takes from the tree, and from nowhere else:
+      /emu68/bcm2712-sdio2  "reg" (address of the host), "clock-hz" (its
+                            base clock, 200 MHz)
+      /emu68/bcm2712-mmio   "soc-vc7" (the window through which the BCM
+                            system timer is reached)
+    and starts only when all three are there and plausible; otherwise it
+    refuses the board as 1.14 does, without touching hardware.  On this
+    family it never uses the mailbox, the GPIO block, the clock manager or
+    the antenna calls of the Pi 3/4 (their bases stay NULL).
+    In the host start (BCM2712 only): "card present" is forced and the SD
+    pin set selected in the host's configuration block (the radio is soldered
+    on), the bus power is switched on at 3.3 V, the data timeout is the
+    longest the host has, and the working clock is 25 MHz - the 41.6 MHz
+    asked for on a Pi 3/4 would become 50 MHz from a 200 MHz base, which the
+    card may not be given before high speed is switched on.  No high speed,
+    no DMA yet.  At the clock switch the card clock is switched on again
+    only when the host reports its internal clock stable.  Before the first
+    wait the driver checks that the timer counts.  If it stands, or if the
+    host start ends early, the start ends and RAM:T/wifipi.txt says where:
+    the step (host reset, card present, internal clock, CMD0, CMD8, CMD5,
+    CMD5 voltage, clock switch, CMD3) and the host's status, control,
+    interrupt and configuration words as they stand then, and in words
+    whether the bus power is on, the card clock is on and a card is seen -
+    enough to tell "the bus power did not stay on" from "no card seen" from
+    "no answer to CMD5" without a trace build.  RAM: is gone at power-off: a
+    test run has to copy that file.
+    TEST build "build.py --steplog" (CAOSwifi.device.steplog, not for a
+    release): on a BCM2712 it appends every step of the start to
+    SYS:T/cm5w/steps.txt and closes the file BEFORE the step is taken, and
+    does not start when that file cannot be written - if the machine stops
+    inside the start, the last line on disk says where.
+    The board's Wi-Fi address is taken from the tree ("local-mac-address" of
+    the node the alias "wifi0" names) and set on the chip before the first
+    bring-up, as Linux does; the driver reads it back and the connection
+    log (wifilog) says whether the chip took it.
+    Firmware: the CYW43455 files the Pi 4 uses; no new file.
+    The antenna switch is left as the kernel left it: an external antenna on
+    a Compute Module 5 needs dtparam=ant2 in config.txt.
+    NOT DONE: WL_ON is not
+    touched; the host's CQ_CAPABILITY word (+0x44c), which Linux writes, is
+    only read and shown; CAOSwifi.mni is not part of this (it would need the
+    address step, and its debug macro still has the Pi 3/4 timer address).
+  - One clock reader for the whole driver (WiFi_Now, wifipi.h).  Up to 1.14
+    sixteen places read the Pi 3/4 timer address 0xf2003004 themselves.  The
+    address is now found once by the board lookup: the same 0xf2003004 on a
+    Pi 3/4, through the kernel's window on a BCM2712, none on a refused
+    board (a delay asked for without a clock returns at once instead of
+    waiting for ever; no path reaches one today).  Side effect: the --trace builds of 1.14 read that address even
+    on a board the gate had refused (the trace lines of init, open and
+    expunge); they no longer do.  Release builds had no such read.
+  - Pi 3/4: the same registers, values and waits as 1.14.  What differs in
+    the code they run: the timer address comes from the driver's base
+    instead of a constant in the instruction, one "is this a BCM2712" test
+    before the pin set-up, in the host start and in the clock switch, and
+    one byte stored per step of the host start.
+  - Tested (this file, 52528 bytes, CRC32 632C6976):
+    Amiga 500 with a PiStorm (Emu68, Pi 4B), OS 3.9, 24.12.2026: load, scan,
+    join, Internet, unload, and the refusal of an unknown board.
+    Amiga 1200 with a PiStorm32 lite (Emu68, Compute Module 5), 25. and
+    26.12.2026: join on 5 GHz at 20 MHz width, Internet (one 10 MB download
+    at 5.3 MB/s), clean removal, scan from CaffeineNet.  Some later speed
+    runs there had slow phases; the cause is not known.
+    The same Amiga 1200, 30.12.2026, Emu68 26.0: start with Wi-Fi, two
+    changes between cable and Wi-Fi in a running system, unload and reload.
+    Amiga 600 with a PiStorm (Emu68, Compute Module 4) and Amiga 2000 with a
+    PiStorm (Emu68, Pi 3A+), 30.12.2026: start with Wi-Fi, unload and reload,
+    10 MB copied each way twice and compared.  On the Amiga 2000 one of the
+    copies was slow (10 MB in 16 s, the next one in 3.6 s); the cause is not
+    known.
+    NOT tested: Pi 3B, 3B+, Zero W, Zero 2 W and the Raspberry Pi 5 board
+    itself; top speed; long running times; a start with no known network in
+    reach.
+
+1.14 (21.12.2026)  not released on its own
+  - The driver decides from the device tree whether it knows the board
+    BEFORE it touches any hardware.  It starts only on the boards of its
+    firmware table (Raspberry Pi 3B, 3A+, 3B+, 4B, Compute Module 4, Zero W,
+    Zero 2 W: the first "compatible" string of the tree's root) and only
+    when the "mailbox", "mmc" and "gpio" aliases, their "reg" values and the
+    "ranges" of /soc are really in the tree.  On any other board - a
+    Raspberry Pi 5 or Compute Module 5 (BCM2712), also a Compute Module 3
+    and a Pi 400 - it reads the tree, touches no register, no mailbox and no
+    timer, and OpenDevice() fails.  On a CM3 and a Pi 400 no earlier version
+    could work either: the table has no firmware for them (read from the
+    source, not measured).
+    Why: up to 1.13 the init used whatever the three aliases gave, also
+    nothing, and went on to write the GPIO function registers, call the
+    mailbox (two wait loops without a timeout) and wait on the BCM system
+    timer.  On a Compute Module 5 the tree has no "mmc" and no "gpio" alias.
+    One start of a CM5 with this driver in the network start did not reach
+    Workbench (21.12.2026); that the driver was the cause is not proven.
+  - Delays measure elapsed time.  The old loop waited for the 1 MHz system
+    timer to reach an end value; held off for longer than the delay it
+    could miss that value and wait for the 32-bit counter to come round,
+    71 minutes 35 seconds.  The same change in the wait for the chip's HT
+    clock.
+  - Checked on the PC: the compiled init has no hardware access before the
+    board test and every refusal leaves by the exit; the board test and the
+    1.13 lookup, both as the driver's own text, give the same three register
+    addresses on the device tree files of the 3B, 3B+, Zero 2 W, 4B and CM4
+    and refuse the CM3, Pi 400, Pi 5 and CM5 files; ten damaged trees are
+    refused.
+  - Checked on two machines, read-only (the same text as a small tool, no
+    driver loaded): Amiga 500 with a PiStorm (Emu68, Pi 4B), OS 3.9, and
+    Amiga 600 with a PiStorm (Emu68, CM4), AmigaOS 3.2.3: board accepted,
+    the same three addresses as 1.13.
+  - Tested as a driver on three machines, 22. to 24.12.2026: Pi 4B, CM4 and
+    Pi 3A+.  NOT tested: a Pi 3B, 3B+, Zero W or Zero 2 W.
+  - 49340 bytes, CRC32 27FC828F.
+
+
 1.13 (10.12.2026)
   - Bluetooth keeps working on the Raspberry Pi 3A+.  On that board one
     power line (BT_WL_ON, expander GPIO 1) feeds both Wi-Fi and Bluetooth.

@@ -1,7 +1,7 @@
 # CAOSwifi.device
 
 A SANA-II network driver for the Raspberry Pi onboard Broadcom CYW43xx SDIO
-Wi-Fi (Pi 3 / 4 / CM4 / Zero 2 W) on Amigas with a PiStorm running Emu68.
+Wi-Fi (Pi 3 / 4 / CM4 / CM5 / Zero 2 W) on Amigas with a PiStorm running Emu68.
 It works with any SANA-II TCP/IP stack; tested with lwip-amiga, Roadshow 1.15
 and Miami Deluxe.
 
@@ -21,7 +21,8 @@ ported from [Tinic Uro's fork](https://github.com/tinic/WiFiPi.device).
 |---|---|
 | `caoswifi` (default) | the fork |
 | `main` | upstream, unchanged |
-| tag `caoswifi-1.13` | **CAOSwifi.device 1.13 (10.12.2026), the newest driver** |
+| tag `caoswifi-1.15` | **CAOSwifi.device 1.15 (23.12.2026), the newest driver** |
+| tag `caoswifi-1.13` | CAOSwifi.device 1.13 (10.12.2026) |
 | tag `caoswifi-1.12` | CAOSwifi.device 1.12 (06.12.2026) |
 | tag `caoswifi-1.11-draft` | 1.11, a draft, **not released** (open points at the top of [CHANGELOG.txt](CHANGELOG.txt)) |
 | tag `caoswifi-1.10` | CAOSwifi.device 1.10 (02.11.2026) |
@@ -55,13 +56,34 @@ ported from [Tinic Uro's fork](https://github.com/tinic/WiFiPi.device).
 - Bluetooth keeps running on the Pi 3A+ (1.13): its power line `BT_WL_ON` also
   feeds Bluetooth, so the driver only switches it on, never off, and resets the
   Wi-Fi card by an SDIO CMD52 reset (as Linux does) instead of a power pulse.
+- Compute Module 5 (1.15): the driver finds the Wi-Fi host through the nodes that
+  Emu68 puts into the device tree for the BCM2712. The Raspberry Pi 5 has the
+  same chip and is accepted too, but has not been tested.
+- The driver decides from the device tree whether it knows the board before it
+  touches any hardware, and refuses an unknown one (1.14).
 - Pi Zero W entry in the firmware table.
+
+## Tested with 1.15
+
+The released file, on Amigas with a PiStorm (Emu68):
+
+| Board | What ran |
+|---|---|
+| Compute Module 5 (Amiga 1200, Emu68 26.0) | start with Wi-Fi, switching between cable and Wi-Fi, unload and reload; scan with an earlier Emu68 build |
+| Compute Module 4 (Amiga 600) | start with Wi-Fi, unload and reload, 10 MB copied each way and compared |
+| Pi 4 B (Amiga 500) | load, scan, join, Internet, unload |
+| Pi 3 A+ (Amiga 2000) | start with Wi-Fi, unload and reload, 10 MB copied each way and compared |
+
+Not tested with 1.15: Raspberry Pi 5, Pi 3 B, 3 B+, Zero W and Zero 2 W; the top
+speed; long running times; a start with no known network in reach. WPA3 is not
+supported.
 
 The full history is in [CHANGELOG.txt](CHANGELOG.txt).
 
 ## Requirements
 
-- An Amiga with a PiStorm and Emu68 (the driver uses `devicetree.resource`).
+- An Amiga with a PiStorm and Emu68 (the driver uses `devicetree.resource`). On a
+  Compute Module 5 the driver was tested with Emu68 26.0.
 - The Broadcom firmware, CLM blob and NVRAM file for the Pi model, in
   [firmware/](firmware/). The 43455 firmware (Pi 3A+/3B+/4/CM4) is
   deliberately kept at 7.45.234: newer Raspberry Pi OS builds lack the
@@ -70,7 +92,8 @@ The full history is in [CHANGELOG.txt](CHANGELOG.txt).
 
 ## Installing and configuring
 
-1. Copy `CAOSwifi.device` to `DEVS:Networks/`.
+1. Copy `CAOSwifi.device` to `DEVS:Networks/` and the files of
+   [firmware/](firmware/) to `DEVS:Firmware/`.
 2. Put the network into `ENV:Sys/Wireless.prefs` (and `ENVARC:Sys/` to keep
    it), for example:
 
@@ -87,7 +110,8 @@ The full history is in [CHANGELOG.txt](CHANGELOG.txt).
 4. Optional, 5 GHz channel width: `MakeDir ENVARC:CAOSwifi ENV:CAOSwifi`,
    then `SetEnv SAVE CAOSwifi/Width5G 80`, then restart the network.
 
-For the CM4's external antenna see [WiFi.md](WiFi.md).
+For the external antenna of a CM4 see [WiFi.md](WiFi.md); on a CM5 the same line
+`dtparam=ant2` in `config.txt` is used.
 
 ## Building
 
@@ -102,7 +126,8 @@ cd tools && python build.py                              # wifipi-stats, wifipi-
 
 `AMIGA_GCC` is the toolchain's install root (default `/d/amiga-gcc-amiga6`).
 Built this way, each tag gives its released binary byte for byte:
-`caoswifi-1.13` 49204 bytes, CRC32 `C094DBF7`; `caoswifi-1.12` 49032 bytes,
+`caoswifi-1.15` 52528 bytes, CRC32 `632C6976`; `caoswifi-1.13` 49204 bytes,
+CRC32 `C094DBF7`; `caoswifi-1.12` 49032 bytes,
 `B41DE6A3`; `caoswifi-1.10` 45580 bytes, `A65291FC`. The devicetree headers the build needs are in
 `include/`, so the `devicetree.resource` submodule does not have to be checked
 out. `CMakeLists.txt` is upstream's and is not used by this fork.
@@ -127,10 +152,15 @@ above, `AMIGA_GCC` to point at it). History in
 
 Version 1.9 is a candidate, not a release. It has the same WL_ON and SDIO
 reset change as CAOSwifi.device 1.13, and passed a first MiamiDx test on an
-Amiga 500 with a PiStorm (Emu68), Pi 4 B. The build from this folder is byte
-for byte the tested binary (50504 bytes, CRC32 FBB19850).
+Amiga 500 with a PiStorm (Emu68), Pi 4 B. The tested binary (50504 bytes, CRC32
+FBB19850) is built from commit `b65b6b0`. With the sources of 1.15 the driver
+still compiles, but that build has not been tested, and it does not support the
+Compute Module 5.
 
 ## License
 
 [Mozilla Public License 2.0](LICENSE), like upstream. The original copyright
 notices are kept; the fork's additions are released under the same license.
+Some files carry their own notice (ISC, from OpenBSD's `bwfm(4)`, and others).
+The Wi-Fi firmware in [firmware/](firmware/) is not under the MPL: see
+[firmware/README.txt](firmware/README.txt).

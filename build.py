@@ -50,7 +50,7 @@ INCS = f"-I include -I {EMU68} -I {NDK}"
 
 # No git repo here, so synthesise the $VER string CMake/verstring.cmake builds.
 # Fork version line (1.x) deliberately deviates from upstream's 0.x numbering.
-VERSTRING = "$VER: CAOSwifi 1.13 (10.12.2026)"
+VERSTRING = "$VER: CAOSwifi 1.15 (23.12.2026)"
 
 # Two build variants:
 #   release (default)   -> WIFI_QUIET: D(bug(...)) logging compiled out (silent,
@@ -104,6 +104,13 @@ elif "--trace" in sys.argv:
 #                          firmware's SDPCM flow-control byte is set; '.fc' suffix.
 #   --inject-drop      -> TEST (31.10.2026): drop the first bus:rxglom answer per
 #                          load, to run the 1.9 timeout/retry path; '.injdrop' suffix.
+#   --steplog          -> TEST (23.12.2026), first loads on a Pi 5 / CM5: every step of the start
+#                          is appended to SYS:T/cm5w/steps.txt (file closed) before it is
+#                          taken; no start if that file cannot be written; '.steplog' suffix.
+if "--steplog" in sys.argv:
+    CFLAGS += " -DWIFI_STEPLOG"
+    OUT += ".steplog"
+    print(f"=== + STEPLOG (steps of the start to a file on disk, BCM2712 only) -> '{OUT}' ===")
 if "--inject-drop" in sys.argv:
     CFLAGS += " -DWIFI_INJECT_DROP"
     OUT += ".injdrop"
